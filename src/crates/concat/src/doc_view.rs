@@ -1178,7 +1178,7 @@ pub fn mask_number(mask: &Mask, number: MaskNumber) -> Option<&Animated<f64>> {
                 MaskNumber::Height => height,
                 _ => roundness,
             },
-            MaskSource::Unknown(_) => return None,
+            MaskSource::Path { .. } | MaskSource::Unknown(_) => return None,
         },
     })
 }
@@ -1204,7 +1204,7 @@ pub fn mask_number_mut(mask: &mut Mask, number: MaskNumber) -> Option<&mut Anima
                 MaskNumber::Height => height,
                 _ => roundness,
             },
-            MaskSource::Unknown(_) => return None,
+            MaskSource::Path { .. } | MaskSource::Unknown(_) => return None,
         },
     })
 }
@@ -1219,6 +1219,98 @@ pub fn mask_keyed(mask: &Mask) -> bool {
     MASK_NUMBERS
         .iter()
         .any(|number| mask_number(mask, *number).is_some_and(Animated::is_keyed))
+        || matches!(&mask.source, MaskSource::Path { points } if points.is_keyed())
+}
+
+/// Whether a mask is a pen path.
+pub fn mask_is_pen(mask: &Mask) -> bool {
+    matches!(mask.source, MaskSource::Path { .. })
+}
+
+/// A pen mask's anchors at a content tick: the standing path, or its
+/// keys interpolated point by point - held whole between keys of
+/// different counts, as the engine holds them. None for another mask.
+pub fn path_points_at(mask: &Mask, at: Tick) -> Option<Vec<concat_doc::model::PathPoint>> {
+    let MaskSource::Path { points } = &mask.source else {
+        return None;
+    };
+    let spell = |points: &[concat_doc::model::PathPoint]| {
+        points
+            .iter()
+            .map(|point| concat_core::mask::PathPoint {
+                anchor: point.anchor,
+                handle_in: point.handle_in,
+                handle_out: point.handle_out,
+            })
+            .collect::<Vec<_>>()
+    };
+    let unspell = |points: Vec<concat_core::mask::PathPoint>| {
+        points
+            .into_iter()
+            .map(|point| concat_doc::model::PathPoint {
+                anchor: point.anchor,
+                handle_in: point.handle_in,
+                handle_out: point.handle_out,
+            })
+            .collect()
+    };
+    let Some(first) = points.keys.first() else {
+        return Some(points.value.clone());
+    };
+    if at <= first.at {
+        return Some(first.value.clone());
+    }
+    for pair in points.keys.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if at <= b.at {
+            let span = (b.at - a.at).get() as f64;
+            let u = if span > 0.0 {
+                (at - a.at).get() as f64 / span
+            } else {
+                1.0
+            };
+            return Some(unspell(concat_core::mask::interpolate_points(
+                &spell(&a.value),
+                &spell(&b.value),
+                eased(&b.ease, u),
+            )));
+        }
+    }
+    points.keys.last().map(|key| key.value.clone())
+}
+
+/// Writes a pen path the way the person means it on the echo: the
+/// standing path while it has no keys, and once it rides, the key at
+/// `at` - put on if there is none there, with the ease of the key
+/// behind it, as [`write_at`] does for a number. False for another mask.
+pub fn write_path_at(mask: &mut Mask, points: Vec<concat_doc::model::PathPoint>, at: Tick) -> bool {
+    let MaskSource::Path { points: held } = &mut mask.source else {
+        return false;
+    };
+    if held.keys.is_empty() {
+        held.value = points;
+        return true;
+    }
+    if let Some(key) = held.keys.iter_mut().find(|key| near(key.at, at)) {
+        key.value = points;
+        return true;
+    }
+    let ease = held
+        .keys
+        .iter()
+        .rev()
+        .find(|key| key.at < at)
+        .map_or(Ease::LINEAR, |key| key.ease.clone());
+    let place = held.keys.partition_point(|key| key.at < at);
+    held.keys.insert(
+        place,
+        Key {
+            at,
+            value: points,
+            ease,
+        },
+    );
+    true
 }
 
 /// A mask number held to what the panels let it reach.
@@ -1238,7 +1330,7 @@ pub fn mask_clamp(number: MaskNumber, value: f64) -> f64 {
 pub fn mask_shape(mask: &Mask) -> Option<concat_core::mask::MaskShape> {
     match &mask.source {
         MaskSource::Shape { shape, .. } => engine_mask_shape(shape),
-        MaskSource::Unknown(_) => None,
+        MaskSource::Path { .. } | MaskSource::Unknown(_) => None,
     }
 }
 
@@ -1311,6 +1403,12 @@ pub fn mask_of(id: MaskId, shape: concat_core::mask::MaskShape) -> Mask {
         roundness: Animated::fixed(0.0),
     };
     mask
+}
+
+/// A new pen mask: the document's own, a rounded square in the middle
+/// the pen then redraws.
+pub fn pen_mask_of(id: MaskId) -> Mask {
+    Mask::pen(id)
 }
 
 // ── what the inspector offers ──

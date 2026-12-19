@@ -607,7 +607,9 @@ fn shape_masks_match_the_cpu_reference() {
 /// a cutout's matte.
 #[test]
 fn a_mask_stack_matches_the_cpu_reference() {
-    use concat_core::mask::{MaskMode, MaskShape, MaskStack, ShapeMask, StackedMask};
+    use concat_core::mask::{
+        MaskMode, MaskShape, MaskStack, PathMask, PathPoint, ShapeMask, StackedMask,
+    };
     let circle = |width: f64, feather: f64| ShapeMask {
         width,
         height: width,
@@ -637,6 +639,26 @@ fn a_mask_stack_matches_the_cpu_reference() {
                         height: 0.3,
                         feather: 0.2,
                         ..ShapeMask::default()
+                    })
+                },
+            ],
+        ),
+        (
+            "a pen path over a circle, feathered and grown",
+            vec![
+                StackedMask::adding(circle(0.85, 0.0)),
+                StackedMask {
+                    mode: MaskMode::Subtract,
+                    expand: 0.03,
+                    ..StackedMask::adding_path(PathMask {
+                        feather: 0.12,
+                        ..PathMask::new(vec![
+                            PathPoint::smooth([0.0, -0.3], [0.18, 0.0]),
+                            PathPoint::smooth([0.3, 0.05], [0.0, 0.18]),
+                            PathPoint::corner([0.05, 0.32]),
+                            PathPoint::corner([-0.28, 0.2]),
+                            PathPoint::smooth([-0.3, -0.1], [0.0, -0.15]),
+                        ])
                     })
                 },
             ],

@@ -1617,7 +1617,8 @@ export component VideoPanel inherits VerticalLayout {
         Glyph.mask-circle,
         Glyph.mask-rectangle,
         Glyph.mask-heart,
-        Glyph.mask-star
+        Glyph.mask-star,
+        Glyph.mask-pen
     ];
     /// How a mask joins the ones above it, as the model orders them.
     property <[string]> mask-modes: [
@@ -1632,7 +1633,8 @@ export component VideoPanel inherits VerticalLayout {
         I18n.t("mask.circle"),
         I18n.t("mask.rectangle"),
         I18n.t("mask.heart"),
-        I18n.t("mask.star")
+        I18n.t("mask.star"),
+        I18n.t("mask.pen")
     ];
 
     function seed() {
@@ -2293,6 +2295,15 @@ export component VideoPanel inherits VerticalLayout {
                 }
             }
 
+            if root.mask == 6: Text {
+                x: Theme.pad;
+                width: parent.width - Theme.pad * 2;
+                text: I18n.t("mask.penHint");
+                color: Theme.fg-dim;
+                font-size: Theme.fs-sm;
+                wrap: word-wrap;
+            }
+
             if root.mask >= 0: Row {
                 label: I18n.t("common.mode");
                 Select {
@@ -2341,7 +2352,7 @@ export component VideoPanel inherits VerticalLayout {
             }
 
             // A line has no size, and a mirror only its thickness.
-            if root.mask >= 2: Param {
+            if root.mask >= 2 && root.mask < 6: Param {
                 label: I18n.t("common.width");
                 keyable: true;
                 field: ClipField.mask-width;
@@ -2356,7 +2367,7 @@ export component VideoPanel inherits VerticalLayout {
                 changed(v) => { root.set(ClipField.mask-width, v); root.commit(); }
             }
 
-            if root.mask >= 1: Param {
+            if root.mask >= 1 && root.mask < 6: Param {
                 label: root.mask == 1 ? I18n.t("mask.thickness") : I18n.t("common.height");
                 keyable: true;
                 field: ClipField.mask-height;

@@ -17,7 +17,7 @@ use crate::id::{AnyId, TypedId};
 use crate::time::{Tick, TickDur, TickLen};
 
 use super::animated::{Animated, Ease, Key};
-use super::effect::{Effect, Mask, MaskSource, Param};
+use super::effect::{Effect, Mask, MaskSource, Param, PathPoint};
 use super::ids::{ItemId, LaneId, MaskId, MediaId, SequenceId, known};
 use super::index::lowest;
 use super::item::{Content, Heard, Item, LinkKind, MediaCut, Take};
@@ -432,16 +432,47 @@ impl<'a> Check<'a> {
         self.animated(id, "feather", &mask.feather, Domain::Unit);
         self.animated(id, "expand", &mask.expand, Domain::Any);
         self.animated(id, "opacity", &mask.opacity, Domain::Unit);
-        if let MaskSource::Shape {
-            width,
-            height,
-            roundness,
-            ..
-        } = &mask.source
-        {
-            self.animated(id, "source.width", width, Domain::NonNegative);
-            self.animated(id, "source.height", height, Domain::NonNegative);
-            self.animated(id, "source.roundness", roundness, Domain::Unit);
+        match &mask.source {
+            MaskSource::Shape {
+                width,
+                height,
+                roundness,
+                ..
+            } => {
+                self.animated(id, "source.width", width, Domain::NonNegative);
+                self.animated(id, "source.height", height, Domain::NonNegative);
+                self.animated(id, "source.roundness", roundness, Domain::Unit);
+            }
+            MaskSource::Path { points } => {
+                self.path_points(id, &points.value);
+                self.keys(id, "source.points", &points.keys, |cx, value| {
+                    cx.path_points(id, value)
+                });
+            }
+            MaskSource::Unknown(_) => {}
+        }
+    }
+
+    /// A pen path's anchors: three to sixty-four of them - the
+    /// engine's cap - every number finite.
+    fn path_points(&mut self, id: AnyId, points: &[PathPoint]) {
+        if !(3..=64).contains(&points.len()) {
+            self.fault(
+                id,
+                Rule::OutOfBounds {
+                    what: "source.points",
+                },
+            );
+        }
+        for point in points {
+            let numbers = point
+                .anchor
+                .iter()
+                .chain(point.handle_in.iter().flatten())
+                .chain(point.handle_out.iter().flatten());
+            for value in numbers {
+                self.number(id, "source.points", *value, Domain::Any);
+            }
         }
     }
 

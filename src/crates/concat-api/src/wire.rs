@@ -648,6 +648,43 @@ pub enum MaskSource {
         #[serde(default)]
         roundness: f64,
     },
+    /// A pen path: a closed Bézier outline.
+    Path {
+        /// The anchors, fractions of the picture from its centre.
+        points: Vec<PathPoint>,
+        /// The whole path keyed, for rotoscoping.
+        #[serde(default)]
+        path_keys: Vec<PathKey>,
+    },
+}
+
+/// One anchor of a pen path, as the document holds it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathPoint {
+    /// The anchor, a fraction of the picture from its centre.
+    pub anchor: [f64; 2],
+    /// The handle into it, relative to the anchor; absent is a corner.
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    pub handle_in: Option<[f64; 2]>,
+    /// The handle out of it, relative to the anchor.
+    #[serde(default, rename = "out", skip_serializing_if = "Option::is_none")]
+    pub handle_out: Option<[f64; 2]>,
+}
+
+/// A pen path whole at a share of its clip.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathKey {
+    /// Where in the clip, `0..=1`.
+    pub at: f64,
+    /// The anchors there.
+    pub points: Vec<PathPoint>,
+    /// How it is approached.
+    #[serde(default = "linear")]
+    pub ease: KeyEase,
 }
 
 impl Default for MaskSource {
@@ -2023,6 +2060,23 @@ pub enum Command {
         mask_id: String,
         number: String,
     },
+    SetMaskPath {
+        clip_id: String,
+        mask_id: String,
+        /// Where in the clip, `0..=1`; absent for the standing path.
+        #[serde(default)]
+        at: Option<f64>,
+        points: Vec<PathPoint>,
+        #[serde(default = "linear")]
+        ease: KeyEase,
+    },
+    ClearMaskPathKey {
+        clip_id: String,
+        mask_id: String,
+        /// Where in the clip; absent for every path key.
+        #[serde(default)]
+        at: Option<f64>,
+    },
     SetClipCutout {
         clip_id: String,
         #[serde(default)]
@@ -2374,6 +2428,23 @@ fn effects(
         .collect()
 }
 
+/// Wire anchors as the document's, every number finite.
+fn path_points(points: &[PathPoint]) -> Result<Vec<m::PathPoint>, String> {
+    let pair = |[x, y]: [f64; 2]| -> Result<[f64; 2], String> {
+        Ok([finite(x, "a path anchor")?, finite(y, "a path anchor")?])
+    };
+    points
+        .iter()
+        .map(|point| {
+            Ok(m::PathPoint {
+                anchor: pair(point.anchor)?,
+                handle_in: point.handle_in.map(pair).transpose()?,
+                handle_out: point.handle_out.map(pair).transpose()?,
+            })
+        })
+        .collect()
+}
+
 /// A wire mask as the document's.
 fn mask(item: &m::Item, mask: &Mask) -> Result<m::Mask, String> {
     let held: Vec<m::MaskId> = item
@@ -2389,23 +2460,13 @@ fn mask(item: &m::Item, mask: &Mask) -> Result<m::Mask, String> {
         .filter(|id| held.contains(id))
         .unwrap_or_else(placeholder);
     let k = |name: &str, value: f64| keyed(item, value, mask.keys.get(name));
-    let MaskSource::Shape {
-        shape,
-        width,
-        height,
-        roundness,
-    } = &mask.source;
-    Ok(m::Mask {
-        id: mask_id,
-        name: mask.name.clone(),
-        mode: match mask.mode {
-            MaskMode::Add => m::MaskMode::Add,
-            MaskMode::Subtract => m::MaskMode::Subtract,
-            MaskMode::Intersect => m::MaskMode::Intersect,
-            MaskMode::None => m::MaskMode::None,
-        },
-        invert: mask.invert,
-        source: m::MaskSource::Shape {
+    let source = match &mask.source {
+        MaskSource::Shape {
+            shape,
+            width,
+            height,
+            roundness,
+        } => m::MaskSource::Shape {
             shape: match shape {
                 MaskShape::Linear => m::MaskShape::Linear,
                 MaskShape::Mirror => m::MaskShape::Mirror,
@@ -2418,6 +2479,31 @@ fn mask(item: &m::Item, mask: &Mask) -> Result<m::Mask, String> {
             height: k("height", height.unwrap_or(0.66))?,
             roundness: k("roundness", *roundness)?,
         },
+        MaskSource::Path { points, path_keys } => {
+            let mut path = Animated::fixed(path_points(points)?);
+            for key in path_keys {
+                path.keys.push(m::Key {
+                    at: share_at(item, key.at)?,
+                    value: path_points(&key.points)?,
+                    ease: ease(key.ease),
+                });
+            }
+            path.keys.sort_by_key(|key| key.at);
+            path.keys.dedup_by_key(|key| key.at);
+            m::MaskSource::Path { points: path }
+        }
+    };
+    Ok(m::Mask {
+        id: mask_id,
+        name: mask.name.clone(),
+        mode: match mask.mode {
+            MaskMode::Add => m::MaskMode::Add,
+            MaskMode::Subtract => m::MaskMode::Subtract,
+            MaskMode::Intersect => m::MaskMode::Intersect,
+            MaskMode::None => m::MaskMode::None,
+        },
+        invert: mask.invert,
+        source,
         x: k("x", mask.x)?,
         y: k("y", mask.y)?,
         scale: k("scale", mask.scale)?,
@@ -2938,6 +3024,34 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             mask: id(mask_id)?,
             number: mask_number(number)?,
         },
+        W::SetMaskPath {
+            clip_id,
+            mask_id,
+            at,
+            points,
+            ease: e,
+        } => {
+            let (item_id, it) = item(model, clip_id)?;
+            D::SetMaskPath {
+                item: item_id,
+                mask: id(mask_id)?,
+                at: at.map(|at| share_at(it, at)).transpose()?,
+                points: path_points(points)?,
+                ease: ease(*e),
+            }
+        }
+        W::ClearMaskPathKey {
+            clip_id,
+            mask_id,
+            at,
+        } => {
+            let (item_id, it) = item(model, clip_id)?;
+            D::ClearMaskPathKey {
+                item: item_id,
+                mask: id(mask_id)?,
+                at: at.map(|at| share_at(it, at)).transpose()?,
+            }
+        }
         W::SetClipCutout { clip_id, cutout: c } => D::SetClipCutout {
             item: id(clip_id)?,
             cutout: c.as_ref().map(cutout).transpose()?,

@@ -98,16 +98,23 @@ pub(super) fn shifted_mask(mask: &model::Mask, shift: TickDur) -> model::Mask {
     ] {
         each(number);
     }
-    if let model::MaskSource::Shape {
-        width,
-        height,
-        roundness,
-        ..
-    } = &mut mask.source
-    {
-        for number in [width, height, roundness] {
-            each(number);
+    match &mut mask.source {
+        model::MaskSource::Shape {
+            shape: _,
+            width,
+            height,
+            roundness,
+        } => {
+            for number in [width, height, roundness] {
+                each(number);
+            }
         }
+        model::MaskSource::Path { points } => {
+            for key in &mut points.keys {
+                key.at += shift;
+            }
+        }
+        model::MaskSource::Unknown(_) => {}
     }
     mask
 }
@@ -672,6 +679,10 @@ impl Studio {
     /// Delete: the selection goes, and the hole stays unless the timeline
     /// is magnetic.
     pub fn delete_selected(&mut self) {
+        // A picked pen anchor goes before the clip it is on.
+        if self.pen_delete_point() {
+            return;
+        }
         // A selected transition goes on its own, leaving a plain cut.
         if self.selected_transition().is_some() {
             self.remove_transition();

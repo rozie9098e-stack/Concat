@@ -14,7 +14,7 @@
 //! This is the one place the per-frame arithmetic lives; the plan asks the
 //! clip, and the clip asks here.
 
-use crate::mask::{ShapeMask, StackedMask};
+use crate::mask::{MaskKind, PathMask, PathPoint, ShapeMask, StackedMask, interpolate_points};
 use crate::timeline::Transform;
 
 /// How a key is approached from the one before it: a CSS timing function,
@@ -294,7 +294,66 @@ impl MaskTracks {
             scale: self.scale.slice(from, to),
             opacity: self.opacity.slice(from, to),
             expand: self.expand.slice(from, to),
+            path: self.slice_path(from, to),
         }
+    }
+
+    /// The path keys' part of the ride, as [`Track::slice`] does for a
+    /// number: the anchors at each end and every key inside, eased
+    /// stretches walked in straight steps first so a cut bends as the
+    /// whole did.
+    fn slice_path(&self, from: f64, to: f64) -> Vec<PathKey> {
+        if self.path.is_empty() {
+            return Vec::new();
+        }
+        let span = to - from;
+        if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return vec![PathKey {
+                at: 0.0,
+                points: self.path_at(&[], from),
+                ease: Ease::LINEAR,
+            }];
+        }
+        let mut keys = vec![PathKey {
+            at: 0.0,
+            points: self.path_at(&[], from),
+            ease: Ease::LINEAR,
+        }];
+        // Walk each eased stretch in steps, as a number's slice does.
+        let mut walked: Vec<PathKey> = Vec::new();
+        for pair in self.path.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            walked.push(a.clone());
+            if !b.ease.is_linear() && b.at > a.at {
+                for step in 1..8 {
+                    let t = step as f64 / 8.0;
+                    walked.push(PathKey {
+                        at: a.at + (b.at - a.at) * t,
+                        points: interpolate_points(&a.points, &b.points, b.ease.apply(t)),
+                        ease: Ease::LINEAR,
+                    });
+                }
+            }
+        }
+        if let Some(last) = self.path.last() {
+            walked.push(last.clone());
+        }
+        keys.extend(
+            walked
+                .into_iter()
+                .filter(|key| key.at > from && key.at < to)
+                .map(|key| PathKey {
+                    at: (key.at - from) / span,
+                    ease: Ease::LINEAR,
+                    ..key
+                }),
+        );
+        keys.push(PathKey {
+            at: 1.0,
+            points: self.path_at(&[], to),
+            ease: Ease::LINEAR,
+        });
+        keys
     }
 }
 
@@ -346,6 +405,21 @@ pub struct MaskTracks {
     pub opacity: Track,
     /// How far its edge is moved out.
     pub expand: Track,
+    /// A pen path's anchors, keyed whole: rotoscoping. Empty for a
+    /// shape mask, and for a path nobody has keyed.
+    pub path: Vec<PathKey>,
+}
+
+/// One key of a pen path: its anchors at one share of the clip, and how
+/// they are reached from the key before.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PathKey {
+    /// Where in the clip, `0..=1`.
+    pub at: f64,
+    /// The anchors there.
+    pub points: Vec<PathPoint>,
+    /// How this key is approached from the previous one.
+    pub ease: Ease,
 }
 
 impl MaskTracks {
@@ -361,6 +435,43 @@ impl MaskTracks {
             && self.scale.is_empty()
             && self.opacity.is_empty()
             && self.expand.is_empty()
+            && self.path.is_empty()
+    }
+
+    /// A pen path's anchors at `x`: `base` with no keys, the first
+    /// key's before it, the last key's after it, and point by point
+    /// between neighbours - holding the earlier key whole when the
+    /// anchor counts differ (see [`interpolate_points`]).
+    pub fn path_at(&self, base: &[PathPoint], x: f64) -> Vec<PathPoint> {
+        let Some(first) = self.path.first() else {
+            return base.to_vec();
+        };
+        if x <= first.at {
+            return first.points.clone();
+        }
+        for pair in self.path.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if x <= b.at {
+                if b.at <= a.at {
+                    return b.points.clone();
+                }
+                let t = b.ease.apply((x - a.at) / (b.at - a.at));
+                return interpolate_points(&a.points, &b.points, t);
+            }
+        }
+        self.path[self.path.len() - 1].points.clone()
+    }
+
+    /// `base` at `x` for a pen path: its keyed anchors and numbers.
+    pub fn path_mask_at(&self, base: &PathMask, x: f64) -> PathMask {
+        PathMask {
+            points: self.path_at(&base.points, x),
+            x: self.x.value_at(x, base.x),
+            y: self.y.value_at(x, base.y),
+            rotation: self.rotation.value_at(x, base.rotation),
+            feather: self.feather.value_at(x, base.feather).clamp(0.0, 1.0),
+            invert: base.invert,
+        }
     }
 
     /// `base` at `x`, a fraction of the clip: each keyed number its ride's
@@ -406,14 +517,20 @@ impl RidingMask {
     /// The mask at `x`, a fraction of the clip: its keyed numbers at their
     /// rides' values and its box scaled.
     pub fn at(&self, x: f64) -> StackedMask {
-        let shape = self.tracks.mask_at(self.base.shape, x);
         let scale = self.tracks.scale.value_at(x, self.scale).max(0.001);
+        let kind = match &self.base.kind {
+            MaskKind::Shape(base) => {
+                let shape = self.tracks.mask_at(*base, x);
+                MaskKind::Shape(ShapeMask {
+                    width: shape.width * scale,
+                    height: shape.height * scale,
+                    ..shape
+                })
+            }
+            MaskKind::Path(base) => MaskKind::Path(self.tracks.path_mask_at(base, x).scaled(scale)),
+        };
         StackedMask {
-            shape: ShapeMask {
-                width: shape.width * scale,
-                height: shape.height * scale,
-                ..shape
-            },
+            kind,
             opacity: self
                 .tracks
                 .opacity
@@ -424,7 +541,7 @@ impl RidingMask {
                 .expand
                 .value_at(x, self.base.expand)
                 .clamp(-0.5, 0.5),
-            ..self.base
+            mode: self.base.mode,
         }
     }
 }
@@ -624,13 +741,21 @@ mod tests {
         };
         let mid = riding.at(0.5);
         assert!(
-            (mid.shape.width - 0.8).abs() < 1e-12,
+            (mid.kind.as_shape().unwrap().width - 0.8).abs() < 1e-12,
             "the key, not a factor on 5, then the scale"
         );
-        assert_eq!(mid.shape.x, 0.1, "an unkeyed number is the base's");
-        assert_eq!(mid.shape.feather, 1.0, "held to its range");
+        assert_eq!(
+            mid.kind.as_shape().unwrap().x,
+            0.1,
+            "an unkeyed number is the base's"
+        );
+        assert_eq!(
+            mid.kind.as_shape().unwrap().feather,
+            1.0,
+            "held to its range"
+        );
         assert!((mid.opacity - 0.5).abs() < 1e-12);
-        assert!((riding.at(0.25).shape.feather - 1.0).abs() < 1e-12);
+        assert!((riding.at(0.25).kind.as_shape().unwrap().feather - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -687,5 +812,47 @@ mod tests {
             key(1.0, 1.0, Ease::LINEAR),
         ]);
         assert_eq!(straight.resample(12), straight);
+    }
+    #[test]
+    fn a_keyed_pen_path_rides_between_its_keys() {
+        let square = |dx: f64| {
+            vec![
+                PathPoint::corner([-0.25 + dx, -0.25]),
+                PathPoint::corner([0.25 + dx, -0.25]),
+                PathPoint::corner([0.25 + dx, 0.25]),
+                PathPoint::corner([-0.25 + dx, 0.25]),
+            ]
+        };
+        let riding = RidingMask {
+            base: StackedMask::adding_path(PathMask::new(square(0.0))),
+            scale: 1.0,
+            tracks: MaskTracks {
+                path: vec![
+                    PathKey {
+                        at: 0.0,
+                        points: square(0.0),
+                        ease: Ease::LINEAR,
+                    },
+                    PathKey {
+                        at: 1.0,
+                        points: square(0.2),
+                        ease: Ease::LINEAR,
+                    },
+                ],
+                ..MaskTracks::default()
+            },
+        };
+        let mid = riding.at(0.5);
+        let path = mid.kind.as_path().unwrap();
+        assert!((path.points[0].anchor[0] - (-0.15)).abs() < 1e-12);
+        // Before the first key and after the last, the ends hold.
+        assert_eq!(riding.at(-1.0).kind.as_path().unwrap().points, square(0.0));
+        assert_eq!(riding.at(2.0).kind.as_path().unwrap().points, square(0.2));
+        // A slice keeps the ride it cuts.
+        let sliced = riding.tracks.slice(0.25, 0.75);
+        let start = sliced.path_at(&[], 0.0);
+        assert!((start[0].anchor[0] - (-0.2)).abs() < 1e-12);
+        let end = sliced.path_at(&[], 1.0);
+        assert!((end[0].anchor[0] - (-0.1)).abs() < 1e-12);
     }
 }

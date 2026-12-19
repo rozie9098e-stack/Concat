@@ -7,7 +7,7 @@
 use crate::model::ids::known;
 use crate::model::{
     Animated, Background, Content, Cutout, CutoutMode, Ease, EffectId, Entry, Item, ItemId, Key,
-    MaskId, MaskSource, MediaKind, Stabilize, Stroke, Subject, Take, TextRun, VoiceMix,
+    MaskId, MaskSource, MediaKind, PathPoint, Stabilize, Stroke, Subject, Take, TextRun, VoiceMix,
 };
 use crate::time::{Tick, TickDur};
 
@@ -145,7 +145,7 @@ fn mask_number(item: &mut Item, mask: MaskId, number: MaskNumber) -> Option<&mut
                 MaskNumber::Height => height,
                 _ => roundness,
             },
-            MaskSource::Unknown(_) => return None,
+            MaskSource::Path { .. } | MaskSource::Unknown(_) => return None,
         },
     })
 }
@@ -555,6 +555,71 @@ impl Ed<'_> {
                 match at {
                     Some(at) => take_key(&mut n.keys, at),
                     None => n.keys.clear(),
+                }
+            }
+        })
+    }
+
+    /// `setMaskPath`: a pen mask's anchors, standing or keyed.
+    pub(crate) fn set_mask_path(
+        &mut self,
+        id: ItemId,
+        mask: MaskId,
+        at: Option<Tick>,
+        points: &[PathPoint],
+        ease: &Ease,
+    ) -> Result<(), CommandError> {
+        let usable = (3..=64).contains(&points.len())
+            && points.iter().all(|point| {
+                point
+                    .anchor
+                    .iter()
+                    .chain(point.handle_in.iter().flatten())
+                    .chain(point.handle_out.iter().flatten())
+                    .all(|value| value.is_finite())
+            });
+        if !usable {
+            return super::refuse("A mask path needs three to sixty-four anchors.");
+        }
+        let points = points.to_vec();
+        self.touch(id, |item| {
+            let Some(mask) = item
+                .masks
+                .iter_mut()
+                .filter_map(Entry::known_mut)
+                .find(|m| m.id == mask)
+            else {
+                return;
+            };
+            if let MaskSource::Path { points: held } = &mut mask.source {
+                match at {
+                    Some(at) => put_key(&mut held.keys, at, points, ease),
+                    None => held.value = points,
+                }
+            }
+        })
+    }
+
+    /// `clearMaskPathKey`, or every path key with no place.
+    pub(crate) fn clear_mask_path_key(
+        &mut self,
+        id: ItemId,
+        mask: MaskId,
+        at: Option<Tick>,
+    ) -> Result<(), CommandError> {
+        self.touch(id, |item| {
+            let Some(mask) = item
+                .masks
+                .iter_mut()
+                .filter_map(Entry::known_mut)
+                .find(|m| m.id == mask)
+            else {
+                return;
+            };
+            if let MaskSource::Path { points } = &mut mask.source {
+                match at {
+                    Some(at) => take_key(&mut points.keys, at),
+                    None => points.keys.clear(),
                 }
             }
         })

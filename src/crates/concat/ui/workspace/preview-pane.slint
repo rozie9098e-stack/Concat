@@ -237,6 +237,9 @@ component Grip inherits Rectangle {
     /// The platform's command key - Ctrl, or ⌘ on a Mac - was down at the
     /// press: on a picture's grips that is a crop. Read in `pressed`.
     out property <bool> trim;
+    /// Alt was down at the press: on a pen anchor that turns it corner
+    /// or smooth. Read in `pressed`.
+    out property <bool> alt;
 
     /// What the pointer says of the command key as it crosses the grip.
     callback key(held: bool);
@@ -290,6 +293,7 @@ component Grip inherits Rectangle {
                 && event.button == PointerEventButton.left) {
                 self.live = true;
                 root.trim = event.modifiers.control || event.modifiers.meta;
+                root.alt = event.modifiers.alt;
                 root.pressed(self.px(), self.py());
             } else if (event.kind == PointerEventKind.up
                 || event.kind == PointerEventKind.cancel) {
@@ -582,7 +586,28 @@ component MaskItem inherits Rectangle {
         stroke-width: 1.25px;
     }
 
-    Grip {
+    // The pen's handle lines, under its anchors: from each anchor to
+    // the ends of its handles.
+    for point in root.item.mask == 6 ? root.item.pen-points : []: Path {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        viewbox-width: 1000;
+        viewbox-height: 1000;
+        commands: (point.has-in
+                ? "M " + point.in-x * 1000 + " " + point.in-y * 1000
+                    + " L " + point.x * 1000 + " " + point.y * 1000 + " "
+                : "")
+            + (point.has-out
+                ? "M " + point.x * 1000 + " " + point.y * 1000
+                    + " L " + point.out-x * 1000 + " " + point.out-y * 1000
+                : "");
+        stroke: Theme.accent;
+        stroke-width: 1px;
+    }
+
+    if !root.item.pen-drawing: Grip {
         turn: true;
         at-x: root.item.mask-cx * root.width;
         at-y: root.item.mask-cy * root.height;
@@ -593,7 +618,7 @@ component MaskItem inherits Rectangle {
         released => { root.released(); }
     }
     // A line has no width and no height; a band only its thickness.
-    if root.item.mask >= 2: Grip {
+    if root.item.mask >= 2 && root.item.mask < 6: Grip {
         at-x: root.item.mask-wx * root.width;
         at-y: root.item.mask-wy * root.height;
         stage-w: root.width; stage-h: root.height;
@@ -602,7 +627,7 @@ component MaskItem inherits Rectangle {
         dragged(x, y, snap) => { root.dragged(x, y, snap); }
         released => { root.released(); }
     }
-    if root.item.mask >= 1: Grip {
+    if root.item.mask >= 1 && root.item.mask < 6: Grip {
         at-x: root.item.mask-hx * root.width;
         at-y: root.item.mask-hy * root.height;
         stage-w: root.width; stage-h: root.height;
@@ -611,7 +636,7 @@ component MaskItem inherits Rectangle {
         dragged(x, y, snap) => { root.dragged(x, y, snap); }
         released => { root.released(); }
     }
-    if root.item.mask >= 2: Grip {
+    if root.item.mask >= 2 && root.item.mask < 6: Grip {
         at-x: root.item.mask-kx * root.width;
         at-y: root.item.mask-ky * root.height;
         stage-w: root.width; stage-h: root.height;
@@ -620,7 +645,7 @@ component MaskItem inherits Rectangle {
         dragged(x, y, snap) => { root.dragged(x, y, snap); }
         released => { root.released(); }
     }
-    Grip {
+    if !root.item.pen-drawing: Grip {
         turn: true;
         at-x: root.item.mask-rx * root.width;
         at-y: root.item.mask-ry * root.height;
@@ -631,7 +656,7 @@ component MaskItem inherits Rectangle {
         released => { root.released(); }
     }
     // The feather's handle: a hollow ring, unlike the others.
-    feather := Grip {
+    if !root.item.pen-drawing: feather := Grip {
         turn: true;
         at-x: root.item.mask-fx * root.width;
         at-y: root.item.mask-fy * root.height;
@@ -643,6 +668,52 @@ component MaskItem inherits Rectangle {
         pressed(x, y) => { root.grip-pressed(25, x, y); }
         dragged(x, y, snap) => { root.dragged(x, y, snap); }
         released => { root.released(); }
+    }
+
+    // The pen's anchors and handle ends. An anchor is a square, picked
+    // in the accent and white otherwise; a handle end is a small ring.
+    // While the pen is drawing there are no grips: every press is the
+    // next anchor, and the first anchor closes the path.
+    for point[index] in root.item.mask == 6 && !root.item.pen-drawing
+        ? root.item.pen-points : []: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        if point.has-in: Grip {
+            turn: true;
+            plain: true;
+            at-x: point.in-x * root.width;
+            at-y: point.in-y * root.height;
+            stage-w: root.width; stage-h: root.height;
+            cursor: MouseCursor.grab;
+            pressed(x, y) => { root.grip-pressed(200 + index, x, y); }
+            dragged(x, y, snap) => { root.dragged(x, y, snap); }
+            released => { root.released(); }
+        }
+        if point.has-out: Grip {
+            turn: true;
+            plain: true;
+            at-x: point.out-x * root.width;
+            at-y: point.out-y * root.height;
+            stage-w: root.width; stage-h: root.height;
+            cursor: MouseCursor.grab;
+            pressed(x, y) => { root.grip-pressed(300 + index, x, y); }
+            dragged(x, y, snap) => { root.dragged(x, y, snap); }
+            released => { root.released(); }
+        }
+        Grip {
+            plain: index != root.item.pen-selected;
+            at-x: point.x * root.width;
+            at-y: point.y * root.height;
+            stage-w: root.width; stage-h: root.height;
+            cursor: MouseCursor.grab;
+            pressed(x, y) => {
+                root.grip-pressed(100 + index + (self.alt ? 1000 : 0), x, y);
+            }
+            dragged(x, y, snap) => { root.dragged(x, y, snap); }
+            released => { root.released(); }
+        }
     }
 }
 

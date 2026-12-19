@@ -17,8 +17,13 @@
 
 use std::path::Path;
 
-use concat_core::animate::{Ease as AnimEase, Key as AnimKey, MaskTracks, RidingMask, Track};
-use concat_core::mask::{MaskMode as EngineMode, MaskShape as EngineShape, ShapeMask, StackedMask};
+use concat_core::animate::{
+    Ease as AnimEase, Key as AnimKey, MaskTracks, PathKey, RidingMask, Track,
+};
+use concat_core::mask::{
+    MaskKind, MaskMode as EngineMode, MaskShape as EngineShape, PathMask, PathPoint, ShapeMask,
+    StackedMask,
+};
 use concat_core::motion::{Cycle, Looping, Motion as EngineMotion, Move as EngineMove, Moving};
 use concat_doc::model::{
     Animated, Background, Blend, Content, Ease, Effect, Entry, Item, ItemId, LaneId, Mask,
@@ -572,24 +577,6 @@ pub fn masks(item: &Item) -> Vec<RidingMask> {
 
 /// One mask as the engine draws it.
 fn riding(item: &Item, mask: &Mask) -> Option<RidingMask> {
-    let MaskSource::Shape {
-        shape,
-        width,
-        height,
-        roundness,
-    } = &mask.source
-    else {
-        return None;
-    };
-    let shape = match shape {
-        MaskShape::Linear => EngineShape::Linear,
-        MaskShape::Mirror => EngineShape::Mirror,
-        MaskShape::Circle => EngineShape::Circle,
-        MaskShape::Rectangle => EngineShape::Rectangle,
-        MaskShape::Heart => EngineShape::Heart,
-        MaskShape::Star => EngineShape::Star,
-        MaskShape::Unknown(_) => return None,
-    };
     let mode = match mask.mode {
         MaskMode::Add => EngineMode::Add,
         MaskMode::Subtract => EngineMode::Subtract,
@@ -598,9 +585,36 @@ fn riding(item: &Item, mask: &Mask) -> Option<RidingMask> {
         MaskMode::Unknown(_) => return None,
     };
     let t = |number: &Animated<f64>| track(item, number);
-    Some(RidingMask {
-        base: StackedMask {
-            shape: ShapeMask {
+    let mut tracks = MaskTracks {
+        x: t(&mask.x),
+        y: t(&mask.y),
+        rotation: t(&mask.rotation),
+        feather: t(&mask.feather),
+        scale: t(&mask.scale),
+        opacity: t(&mask.opacity),
+        expand: t(&mask.expand),
+        ..MaskTracks::default()
+    };
+    let kind = match &mask.source {
+        MaskSource::Shape {
+            shape,
+            width,
+            height,
+            roundness,
+        } => {
+            let shape = match shape {
+                MaskShape::Linear => EngineShape::Linear,
+                MaskShape::Mirror => EngineShape::Mirror,
+                MaskShape::Circle => EngineShape::Circle,
+                MaskShape::Rectangle => EngineShape::Rectangle,
+                MaskShape::Heart => EngineShape::Heart,
+                MaskShape::Star => EngineShape::Star,
+                MaskShape::Unknown(_) => return None,
+            };
+            tracks.width = t(width);
+            tracks.height = t(height);
+            tracks.roundness = t(roundness);
+            MaskKind::Shape(ShapeMask {
                 shape,
                 x: mask.x.value,
                 y: mask.y.value,
@@ -610,24 +624,51 @@ fn riding(item: &Item, mask: &Mask) -> Option<RidingMask> {
                 roundness: roundness.value,
                 feather: mask.feather.value,
                 invert: mask.invert,
-            },
+            })
+        }
+        MaskSource::Path { points } => {
+            let engine_points = |points: &[concat_doc::model::PathPoint]| {
+                points
+                    .iter()
+                    .map(|point| PathPoint {
+                        anchor: point.anchor,
+                        handle_in: point.handle_in,
+                        handle_out: point.handle_out,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            tracks.path = points
+                .keys
+                .iter()
+                .map(|key| {
+                    let [x1, y1, x2, y2] = ease_of(&key.ease);
+                    PathKey {
+                        at: share_of(item, key.at),
+                        points: engine_points(&key.value),
+                        ease: AnimEase::new(x1, y1, x2, y2),
+                    }
+                })
+                .collect();
+            MaskKind::Path(PathMask {
+                points: engine_points(&points.value),
+                x: mask.x.value,
+                y: mask.y.value,
+                rotation: mask.rotation.value,
+                feather: mask.feather.value,
+                invert: mask.invert,
+            })
+        }
+        MaskSource::Unknown(_) => return None,
+    };
+    Some(RidingMask {
+        base: StackedMask {
+            kind,
             mode,
             opacity: mask.opacity.value,
             expand: mask.expand.value,
         },
         scale: mask.scale.value,
-        tracks: MaskTracks {
-            x: t(&mask.x),
-            y: t(&mask.y),
-            width: t(width),
-            height: t(height),
-            rotation: t(&mask.rotation),
-            roundness: t(roundness),
-            feather: t(&mask.feather),
-            scale: t(&mask.scale),
-            opacity: t(&mask.opacity),
-            expand: t(&mask.expand),
-        },
+        tracks,
     })
 }
 

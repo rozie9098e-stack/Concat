@@ -36,7 +36,7 @@ use concat_core::frame::Frame;
 use concat_core::mask::{MaskStack, MaskUniform, StackUniform};
 
 /// What the mask pass's pipeline is cached under.
-const MASK_STACK_KEY: &str = "concat.mask-stack/1";
+const MASK_STACK_KEY: &str = "concat.mask-stack/2";
 use concat_core::shader::{Lut, RevealMap, ShaderPass, TransitionPass};
 use concat_core::timeline::Blend;
 
@@ -192,6 +192,55 @@ struct Frame {
 struct Params {
     header: vec4<f32>,
     masks: array<vec4<f32>, 32>,
+    // Every pen path's flattened points, two to a four-vector, in
+    // shorter-side units: MaskStack::MAX_POINTS of them.
+    points: array<vec4<f32>, 512>,
+}
+
+// One flattened path point, by its place in the packing.
+fn mask_path_point(at: i32) -> vec2<f32> {
+    let packed = params.points[at / 2];
+    return select(packed.xy, packed.zw, at % 2 == 1);
+}
+
+// The signed distance from p to a packed pen path, negative inside:
+// concat_core::mask::polygon_distance line for line.
+fn mask_path_distance(offset: i32, count: i32, p: vec2<f32>) -> f32 {
+    var nearest = 3.4028235e38;
+    var winding = 0;
+    for (var i = 0; i < count; i = i + 1) {
+        let a = mask_path_point(offset + i);
+        let b = mask_path_point(offset + (i + 1) % count);
+        let ba = b - a;
+        let pa = p - a;
+        var t = 0.0;
+        if (dot(ba, ba) > 0.0) {
+            t = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+        }
+        nearest = min(nearest, length(pa - ba * t));
+        let cross = ba.x * pa.y - ba.y * pa.x;
+        if (a.y <= p.y) {
+            if (b.y > p.y && cross > 0.0) {
+                winding = winding + 1;
+            }
+        } else if (b.y <= p.y && cross < 0.0) {
+            winding = winding - 1;
+        }
+    }
+    return select(nearest, -nearest, winding != 0);
+}
+
+// How much of the picture a packed pen path keeps:
+// concat_core::mask::path_coverage_grown line for line.
+fn mask_path_coverage(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, pic: vec2<f32>, grow: f32) -> f32 {
+    let count = i32(round(b.x));
+    if (count < 3) {
+        return 1.0;
+    }
+    let p = vec2<f32>((pic.x - 0.5) * c.x, (pic.y - 0.5) * c.y);
+    let d = mask_path_distance(i32(round(a.w)), count, p) - grow;
+    let kept = 1.0 - smoothstep(-a.z * 0.5, a.z * 0.5, d);
+    return select(kept, 1.0 - kept, a.y > 0.5);
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -230,7 +279,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = params.masks[i * 4 + 1];
         let c = params.masks[i * 4 + 2];
         let d = params.masks[i * 4 + 3];
-        let k = mask_coverage_grown(a, b, c, in.uv, d.z);
+        var k = mask_coverage_grown(a, b, c, in.uv, d.z);
+        if (i32(round(a.x)) == 7) {
+            k = mask_path_coverage(a, b, c, in.uv, d.z);
+        }
         let covered = k * d.y;
         let mode = i32(round(d.x));
         if (mode == 1) {

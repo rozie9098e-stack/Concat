@@ -11,9 +11,10 @@ use concat_doc::commands::{
 };
 use concat_doc::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Content, Cover, Crop, Cutout,
-    CutoutMode, Ease, Effect, EffectId, Frame, Item, ItemId, LaneId, LinkKind, Mask, MaskId, Media,
-    MediaId, MediaKind, Model, Motion, Move, SequenceId, ShapeStyle, Size, SpeedGraph, SpeedPoint,
-    Stabilize, Stroke, Subject, Take, TimeCurve, TimeMap, Title, VoiceKind, VoiceMix,
+    CutoutMode, Ease, Effect, EffectId, Frame, Item, ItemId, LaneId, LinkKind, Mask, MaskId,
+    MaskSource, Media, MediaId, MediaKind, Model, Motion, Move, PathPoint, SequenceId, ShapeStyle,
+    Size, SpeedGraph, SpeedPoint, Stabilize, Stroke, Subject, Take, TimeCurve, TimeMap, Title,
+    VoiceKind, VoiceMix,
 };
 use concat_doc::{
     Budget, Document, Entry as Step, History, Origin, TICKS_PER_SECOND, Tick, TickDur, TickLen,
@@ -2200,6 +2201,86 @@ fn mask_keys() {
         },
     );
     assert_eq!(item(&h, one).masks[0].known().unwrap().id, mask);
+}
+
+#[test]
+fn mask_pen_path() {
+    let mut h = project();
+    let a = add_media(&mut h, video("a", 2.0));
+    let one = clip_at(&mut h, a, 0.0);
+    exec(
+        &mut h,
+        Command::UpdateClip {
+            item: one,
+            patch: ItemPatch {
+                masks: Some(vec![Mask::pen(placeholder())]),
+                ..ItemPatch::default()
+            },
+        },
+    );
+    let mask: MaskId = item(&h, one).masks[0].known().unwrap().id;
+    let triangle = vec![
+        PathPoint::corner([0.0, -0.3]),
+        PathPoint::smooth([0.3, 0.3], [-0.1, 0.0]),
+        PathPoint::corner([-0.3, 0.3]),
+    ];
+    exec(
+        &mut h,
+        Command::SetMaskPath {
+            item: one,
+            mask,
+            at: None,
+            points: triangle.clone(),
+            ease: Ease::LINEAR,
+        },
+    );
+    let mut moved = triangle.clone();
+    moved[0].anchor[0] += 0.1;
+    exec(
+        &mut h,
+        Command::SetMaskPath {
+            item: one,
+            mask,
+            at: Some(secs(1.0)),
+            points: moved.clone(),
+            ease: Ease::LINEAR,
+        },
+    );
+    let got = item(&h, one).masks[0].known().unwrap().clone();
+    let MaskSource::Path { points } = &got.source else {
+        panic!("a pen path");
+    };
+    assert_eq!(points.value, triangle);
+    assert_eq!(points.keys.len(), 1);
+    assert_eq!(points.keys[0].value, moved);
+    // Two anchors is not a shape, and is refused whole.
+    assert!(
+        try_exec(
+            &mut h,
+            Command::SetMaskPath {
+                item: one,
+                mask,
+                at: None,
+                points: triangle[..2].to_vec(),
+                ease: Ease::LINEAR,
+            },
+        )
+        .is_err()
+    );
+    exec(
+        &mut h,
+        Command::ClearMaskPathKey {
+            item: one,
+            mask,
+            at: Some(secs(1.0)),
+        },
+    );
+    let got = item(&h, one).masks[0].known().unwrap().clone();
+    let MaskSource::Path { points } = &got.source else {
+        panic!("a pen path");
+    };
+    assert!(points.keys.is_empty());
+    assert_eq!(points.value, triangle, "the standing path stays");
 }
 
 // ----- Look -----

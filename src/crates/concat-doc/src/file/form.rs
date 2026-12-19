@@ -34,11 +34,11 @@ use crate::model::{
     Entry, Font, Frame, Gradient, GraphFault, Heard, HeldId, Item, ItemId, Key, Lane, LaneId,
     LineHead, Link, LinkKind, Loop, Marker, MarkerId, Mask, MaskId, MaskMode, MaskShape,
     MaskSource, Media, MediaCut, MediaId, MediaKind, MediaOrigin, Motion, Move, Nest, OrderKey,
-    Param, Picture, Raw, Residual, Sequence, SequenceId, ShapeKind, ShapeShadow, ShapeStyle, Size,
-    Sound, SoundStream, Speed, SpeedGraph, SpeedPoint, Stabilize, Stroke, StrokeAlign, StrokeDash,
-    Subject, Take, TextAlign, TextCase, TextRun, TimeCurve, TimeMap, TimePoint, TimedWord, Title,
-    VarietyOrder, VoiceKind, VoiceMix, WordLook, WordLooks, WordMotion, WordMotionKind,
-    WordVariety,
+    Param, PathPoint, Picture, Raw, Residual, Sequence, SequenceId, ShapeKind, ShapeShadow,
+    ShapeStyle, Size, Sound, SoundStream, Speed, SpeedGraph, SpeedPoint, Stabilize, Stroke,
+    StrokeAlign, StrokeDash, Subject, Take, TextAlign, TextCase, TextRun, TimeCurve, TimeMap,
+    TimePoint, TimedWord, Title, VarietyOrder, VoiceKind, VoiceMix, WordLook, WordLooks,
+    WordMotion, WordMotionKind, WordVariety,
 };
 use crate::time::{Rate, Tick, TickDur, TickLen};
 
@@ -806,6 +806,97 @@ impl Form for TimeMap {
     }
 }
 
+/// A pen anchor: `{"anchor":[x,y],"in":[x,y],"out":[x,y]}`, a handle
+/// left out being a corner on that side.
+impl Form for PathPoint {
+    fn put<'d>(&'d self, out: &mut Out<'d>) {
+        let mut obj = out.open();
+        always(out, &mut obj, "anchor", &self.anchor);
+        field(out, &mut obj, "in", &self.handle_in, &None);
+        field(out, &mut obj, "out", &self.handle_out, &None);
+        out.close(obj);
+    }
+    fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
+        let (mut anchor, mut handle_in, mut handle_out) = (None, None, None);
+        fields(node, cx, |key, node, cx| {
+            match key {
+                "anchor" => anchor = Some(<[f64; 2] as Form>::get(node, cx)?),
+                "in" => handle_in = Option::get(node, cx)?,
+                "out" => handle_out = Option::get(node, cx)?,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        Ok(PathPoint {
+            anchor: need(anchor, "anchor")?,
+            handle_in,
+            handle_out,
+        })
+    }
+}
+
+impl Form for Key<Vec<PathPoint>> {
+    fn put<'d>(&'d self, out: &mut Out<'d>) {
+        let mut obj = out.open();
+        always(out, &mut obj, "at", &self.at);
+        always(out, &mut obj, "value", &self.value);
+        field(out, &mut obj, "ease", &self.ease, &Ease::LINEAR);
+        out.close(obj);
+    }
+    fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
+        let (mut at, mut value, mut ease) = (None, None, Ease::LINEAR);
+        fields(node, cx, |key, node, cx| {
+            match key {
+                "at" => at = Some(<Tick as Form>::get(node, cx)?),
+                "value" => value = Some(Vec::get(node, cx)?),
+                "ease" => ease = Ease::get(node, cx)?,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        Ok(Key {
+            at: need(at, "at")?,
+            value: need(value, "value")?,
+            ease,
+        })
+    }
+    fn step(&self, _: usize) -> String {
+        self.at.get().to_string()
+    }
+}
+
+/// A pen path's anchors, or `{"value":[...],"keys":[...]}` keyed.
+impl Form for Animated<Vec<PathPoint>> {
+    fn put<'d>(&'d self, out: &mut Out<'d>) {
+        if self.keys.is_empty() && !out.holds_here() {
+            self.value.put(out);
+            return;
+        }
+        let mut obj = out.open();
+        always(out, &mut obj, "value", &self.value);
+        field(out, &mut obj, "keys", &self.keys, &Vec::new());
+        out.close(obj);
+    }
+    fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
+        if let Kind::Array(_) = node.kind {
+            return Vec::get(node, cx).map(Animated::fixed);
+        }
+        let (mut value, mut keys) = (None, Vec::new());
+        fields(node, cx, |key, node, cx| {
+            match key {
+                "value" => value = Some(Vec::get(node, cx)?),
+                "keys" => keys = Vec::get(node, cx)?,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        Ok(Animated {
+            value: need(value, "value")?,
+            keys,
+        })
+    }
+}
+
 impl Form for MaskSource {
     fn put<'d>(&'d self, out: &mut Out<'d>) {
         match self {
@@ -822,10 +913,30 @@ impl Form for MaskSource {
                 always(out, &mut obj, "roundness", roundness);
                 out.close(obj);
             }),
+            MaskSource::Path { points } => put_choice(out, "path", |out| {
+                let mut obj = out.open();
+                always(out, &mut obj, "points", points);
+                out.close(obj);
+            }),
             MaskSource::Unknown(raw) => out.raw(raw.as_str()),
         }
     }
     fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
+        if let Some(("path", value)) = choice(node) {
+            return get_choice("path", value, cx, |value, cx| {
+                let mut points = None;
+                fields(value, cx, |key, node, cx| {
+                    match key {
+                        "points" => points = Some(Animated::get(node, cx)?),
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                })?;
+                Ok(MaskSource::Path {
+                    points: need(points, "points")?,
+                })
+            });
+        }
         let Some(("shape", value)) = choice(node) else {
             return Ok(MaskSource::Unknown(cx.raw(node)));
         };

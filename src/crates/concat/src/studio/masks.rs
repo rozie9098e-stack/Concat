@@ -206,8 +206,15 @@ pub(super) fn current_index(masks: &[&Mask], focus: Option<&str>) -> Option<usiz
         .or((!masks.is_empty()).then_some(0))
 }
 
-/// Where a mask's shape sits in the picker's list; -1 for none.
+/// The pen's place in the picker's list, after the six shapes.
+pub(super) const PEN_PLACE: usize = 6;
+
+/// Where a mask's shape sits in the picker's list; the pen's place for a
+/// pen path, -1 for none.
 pub(super) fn shape_place(mask: &Mask) -> i32 {
+    if doc_view::mask_is_pen(mask) {
+        return PEN_PLACE as i32;
+    }
     doc_view::mask_shape(mask)
         .and_then(|shape| EngineShape::ALL.iter().position(|s| *s == shape))
         .map_or(-1, |place| place as i32)
@@ -235,10 +242,17 @@ impl Studio {
         if !is_mask_field(field) {
             return false;
         }
+        // Anything but laying a pen down puts the pen down: the drawing
+        // belongs to the mask it was started on.
+        if !matches!(field, ClipField::MaskAdd | ClipField::MaskShape) {
+            self.pen_drawing = None;
+            self.pen_point = None;
+        }
         let ids = self.edit_targets();
         if ids.is_empty() {
             return true;
         }
+        let single = (ids.len() == 1).then(|| ids[0].clone());
         self.commit_targets = ids.clone();
         self.begin_echo();
         let focus = self.mask_focus.clone();
@@ -269,7 +283,10 @@ impl Studio {
                 let shape = place.and_then(|place| EngineShape::ALL.get(place).copied());
                 match field {
                     ClipField::MaskAdd => {
-                        if let Some(shape) = shape {
+                        if place == Some(PEN_PLACE) {
+                            masks.push(doc_view::pen_mask_of(fresh));
+                            refocus = Some(Some(fresh.to_string()));
+                        } else if let Some(shape) = shape {
                             masks.push(doc_view::mask_of(fresh, shape));
                             refocus = Some(Some(fresh.to_string()));
                         }
@@ -298,7 +315,22 @@ impl Studio {
                         }
                     }
                     ClipField::MaskShape => {
-                        if let Some(shape) = shape {
+                        if place == Some(PEN_PLACE) {
+                            // The pen takes the mask over, keeping where it
+                            // was and how it joins; its path starts as the
+                            // rounded square, and the drawing redraws it.
+                            match current {
+                                Some(index) => {
+                                    if !doc_view::mask_is_pen(&masks[index]) {
+                                        masks[index].source = doc_view::pen_mask_of(fresh).source;
+                                    }
+                                }
+                                None => {
+                                    masks.push(doc_view::pen_mask_of(fresh));
+                                    refocus = Some(Some(fresh.to_string()));
+                                }
+                            }
+                        } else if let Some(shape) = shape {
                             match current {
                                 // A new shape keeps where the mask was, its
                                 // turn, softness, mode, invert and keys, and
@@ -351,6 +383,129 @@ impl Studio {
         }
         if let Some(focus) = refocus {
             self.mask_focus = focus;
+        }
+        // The pen, laid on one clip, starts drawing on the monitor: the
+        // next presses there are its anchors. On several clips at once
+        // there is no one monitor to draw on, and the starting square
+        // is what each of them keeps until it is picked on its own.
+        if place == Some(PEN_PLACE)
+            && matches!(field, ClipField::MaskAdd | ClipField::MaskShape)
+            && let Some(clip) = single
+        {
+            self.pen_drawing = Some(PenDrawing {
+                clip,
+                mask: self.mask_focus.clone().unwrap_or_default(),
+                points: Vec::new(),
+            });
+            self.pen_point = None;
+            self.notify(&t("mask.penHint"), false);
+        }
+        true
+    }
+
+    /// Escape while the pen is drawing: the path in the making is put
+    /// down and the mask keeps what it had. True when it meant that.
+    pub fn pen_escape(&mut self) -> bool {
+        if self.pen_drawing.take().is_some() {
+            self.gesture = Gesture::None;
+            self.request_preview();
+            return true;
+        }
+        if self.pen_point.take().is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// Enter while the pen is drawing closes the path, as a press on
+    /// its first anchor does. True when it meant that.
+    pub fn pen_enter(&mut self) -> bool {
+        if self.pen_drawing.is_none() {
+            return false;
+        }
+        self.pen_close();
+        true
+    }
+
+    /// The drawing closed: its anchors become the current mask's path
+    /// in one command - a key at the playhead when the path already
+    /// rides keys, the standing path when it does not. Fewer than three
+    /// anchors is not a shape, and the drawing is simply put down.
+    pub(super) fn pen_close(&mut self) {
+        let Some(drawing) = self.pen_drawing.take() else {
+            return;
+        };
+        self.gesture = Gesture::None;
+        if drawing.points.len() < 3 {
+            self.request_preview();
+            return;
+        }
+        let Some(clip) = self.clip(&drawing.clip).cloned() else {
+            return;
+        };
+        let Some(mask) = self
+            .current_mask(&clip)
+            .filter(|mask| doc_view::mask_is_pen(mask))
+        else {
+            return;
+        };
+        let keyed = matches!(
+            &mask.source,
+            concat_doc::model::MaskSource::Path { points } if points.is_keyed()
+        );
+        let at =
+            keyed.then(|| doc_view::content_at(&clip, doc_view::tick(f64::from(self.playhead))));
+        if let Some(item) = doc_view::parse::<ItemId>(&drawing.clip) {
+            self.apply(Command::SetMaskPath {
+                item,
+                mask: mask.id,
+                at,
+                points: drawing.points,
+                ease: model::Ease::LINEAR,
+            });
+        }
+    }
+
+    /// Delete with a pen anchor picked takes that anchor off, in one
+    /// command on the same terms as closing a drawing. True when it
+    /// meant that; a path of three anchors keeps them all.
+    pub fn pen_delete_point(&mut self) -> bool {
+        let Some(index) = self.pen_point else {
+            return false;
+        };
+        let Some(id) = self.sole_selection() else {
+            return false;
+        };
+        let Some(clip) = self.clip(&id).cloned() else {
+            return false;
+        };
+        let Some(mask) = self
+            .current_mask(&clip)
+            .filter(|mask| doc_view::mask_is_pen(mask))
+        else {
+            return false;
+        };
+        let at = doc_view::content_at(&clip, doc_view::tick(f64::from(self.playhead)));
+        let Some(mut points) = doc_view::path_points_at(mask, at) else {
+            return false;
+        };
+        if points.len() <= 3 || index >= points.len() {
+            return false;
+        }
+        points.remove(index);
+        self.pen_point = None;
+        let keyed = matches!(
+            &mask.source,
+            concat_doc::model::MaskSource::Path { points } if points.is_keyed()
+        );
+        if let Some(item) = doc_view::parse::<ItemId>(&id) {
+            self.apply(Command::SetMaskPath {
+                item,
+                mask: mask.id,
+                at: keyed.then_some(at),
+                points,
+                ease: model::Ease::LINEAR,
+            });
         }
         true
     }

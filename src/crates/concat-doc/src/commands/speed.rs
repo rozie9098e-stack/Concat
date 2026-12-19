@@ -204,16 +204,23 @@ fn rescale_keys(item: &mut Item, old: TickLen, new: TickLen) {
         ] {
             each(a);
         }
-        if let crate::model::MaskSource::Shape {
-            width,
-            height,
-            roundness,
-            ..
-        } = &mut mask.source
-        {
-            for a in [width, height, roundness] {
-                each(a);
+        match &mut mask.source {
+            crate::model::MaskSource::Shape {
+                width,
+                height,
+                roundness,
+                ..
+            } => {
+                for a in [width, height, roundness] {
+                    each(a);
+                }
             }
+            crate::model::MaskSource::Path { points } => {
+                for key in &mut points.keys {
+                    key.at = at(key.at);
+                }
+            }
+            crate::model::MaskSource::Unknown(_) => {}
         }
     }
     for marker in item

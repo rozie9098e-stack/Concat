@@ -844,5 +844,8 @@ fn drop_keys(item: &mut Item) {
         ] {
             a.keys.clear();
         }
+        if let crate::model::MaskSource::Path { points } = &mut mask.source {
+            points.keys.clear();
+        }
     }
 }

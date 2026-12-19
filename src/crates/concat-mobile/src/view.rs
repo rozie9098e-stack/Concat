@@ -374,24 +374,66 @@ fn chain(entries: &[Entry<Effect>], share: &impl Fn(Tick) -> f64) -> Vec<wire::A
 
 /// A mask as `updateClip` takes it; none for one this build cannot spell.
 fn mask(mask: &Mask, share: &impl Fn(Tick) -> f64) -> Option<wire::Mask> {
-    let MaskSource::Shape {
-        shape,
-        width,
-        height,
-        roundness,
-    } = &mask.source
-    else {
-        return None;
-    };
-    let shape = match shape {
-        MaskShape::Linear => wire::MaskShape::Linear,
-        MaskShape::Mirror => wire::MaskShape::Mirror,
-        MaskShape::Circle => wire::MaskShape::Circle,
-        MaskShape::Rectangle => wire::MaskShape::Rectangle,
-        MaskShape::Heart => wire::MaskShape::Heart,
-        MaskShape::Star => wire::MaskShape::Star,
-        MaskShape::Unknown(_) => return None,
-    };
+    let (source, shape_numbers): (wire::MaskSource, Vec<(&str, &Animated<f64>)>) =
+        match &mask.source {
+            MaskSource::Shape {
+                shape,
+                width,
+                height,
+                roundness,
+            } => {
+                let shape = match shape {
+                    MaskShape::Linear => wire::MaskShape::Linear,
+                    MaskShape::Mirror => wire::MaskShape::Mirror,
+                    MaskShape::Circle => wire::MaskShape::Circle,
+                    MaskShape::Rectangle => wire::MaskShape::Rectangle,
+                    MaskShape::Heart => wire::MaskShape::Heart,
+                    MaskShape::Star => wire::MaskShape::Star,
+                    MaskShape::Unknown(_) => return None,
+                };
+                (
+                    wire::MaskSource::Shape {
+                        shape,
+                        width: Some(width.value),
+                        height: Some(height.value),
+                        roundness: roundness.value,
+                    },
+                    vec![
+                        ("width", width),
+                        ("height", height),
+                        ("roundness", roundness),
+                    ],
+                )
+            }
+            MaskSource::Path { points } => {
+                let spell = |points: &[concat_doc::model::PathPoint]| {
+                    points
+                        .iter()
+                        .map(|point| wire::PathPoint {
+                            anchor: point.anchor,
+                            handle_in: point.handle_in,
+                            handle_out: point.handle_out,
+                        })
+                        .collect()
+                };
+                (
+                    wire::MaskSource::Path {
+                        points: spell(&points.value),
+                        path_keys: points
+                            .keys
+                            .iter()
+                            .map(|key| wire::PathKey {
+                                at: share(key.at),
+                                points: spell(&key.value),
+                                ease: ease(&key.ease),
+                            })
+                            .collect(),
+                    },
+                    Vec::new(),
+                )
+            }
+            MaskSource::Unknown(_) => return None,
+        };
     let mode = match mask.mode {
         MaskMode::Add => wire::MaskMode::Add,
         MaskMode::Subtract => wire::MaskMode::Subtract,
@@ -399,7 +441,7 @@ fn mask(mask: &Mask, share: &impl Fn(Tick) -> f64) -> Option<wire::Mask> {
         MaskMode::None => wire::MaskMode::None,
         MaskMode::Unknown(_) => return None,
     };
-    let numbers: [(&str, &Animated<f64>); 10] = [
+    let mut numbers: Vec<(&str, &Animated<f64>)> = vec![
         ("x", &mask.x),
         ("y", &mask.y),
         ("scale", &mask.scale),
@@ -407,10 +449,8 @@ fn mask(mask: &Mask, share: &impl Fn(Tick) -> f64) -> Option<wire::Mask> {
         ("feather", &mask.feather),
         ("expand", &mask.expand),
         ("opacity", &mask.opacity),
-        ("width", width),
-        ("height", height),
-        ("roundness", roundness),
     ];
+    numbers.extend(shape_numbers);
     let ridden: BTreeMap<String, Vec<wire::ParamKey>> = numbers
         .into_iter()
         .filter(|(_, number)| number.is_keyed())
@@ -421,12 +461,7 @@ fn mask(mask: &Mask, share: &impl Fn(Tick) -> f64) -> Option<wire::Mask> {
         name: mask.name.clone(),
         mode,
         invert: mask.invert,
-        source: wire::MaskSource::Shape {
-            shape,
-            width: Some(width.value),
-            height: Some(height.value),
-            roundness: roundness.value,
-        },
+        source,
         x: mask.x.value,
         y: mask.y.value,
         scale: mask.scale.value,

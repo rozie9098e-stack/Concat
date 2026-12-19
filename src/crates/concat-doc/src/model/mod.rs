@@ -232,7 +232,7 @@ use crate::time::Tick;
 
 pub use animated::{Animated, Ease, Key};
 pub use check::{Rule, Violation};
-pub use effect::{Effect, Mask, MaskMode, MaskShape, MaskSource, Param};
+pub use effect::{Effect, Mask, MaskMode, MaskShape, MaskSource, Param, PathPoint};
 pub use ids::{
     Derived, EffectId, Entry, HeldId, ItemId, LaneId, MarkerId, MaskId, MediaId, Raw, Residual,
     SequenceId,

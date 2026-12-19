@@ -63,8 +63,9 @@ use crate::document::{ChangeSet, Commit, Document, Draft, Origin, Rejected};
 use crate::id::{AnyId, MintError, RawId, TypedId, Writer};
 use crate::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Cover, Crop, CutIn, Cutout, Ease,
-    Effect, Frame, Item, ItemId, LaneId, Mask, MaskId, Media, MediaId, Model, Motion, SequenceId,
-    ShapeStyle, Speed, SpeedPoint, Stabilize, Stroke, TimedWord, Title, Violation, VoiceMix,
+    Effect, Frame, Item, ItemId, LaneId, Mask, MaskId, Media, MediaId, Model, Motion, PathPoint,
+    SequenceId, ShapeStyle, Speed, SpeedPoint, Stabilize, Stroke, TimedWord, Title, Violation,
+    VoiceMix,
 };
 use crate::table::TableError;
 use crate::time::{Tick, TickDur, TickLen};
@@ -611,6 +612,31 @@ pub enum Command {
         /// Which number.
         number: MaskNumber,
     },
+    /// `setMaskPath`: a pen mask's anchors, as its standing path with
+    /// no place, or as a key at one. Refused unless the mask is a pen
+    /// path of three to sixty-four finite anchors.
+    SetMaskPath {
+        /// The item.
+        item: ItemId,
+        /// The mask.
+        mask: MaskId,
+        /// Where, on content time; none for the standing path.
+        at: Option<Tick>,
+        /// The anchors there.
+        points: Vec<PathPoint>,
+        /// How a key is reached.
+        ease: Ease,
+    },
+    /// `clearMaskPathKey` with a place, `clearMaskPathKeys` without:
+    /// a pen path's keys taken off.
+    ClearMaskPathKey {
+        /// The item.
+        item: ItemId,
+        /// The mask.
+        mask: MaskId,
+        /// Where; none for every key.
+        at: Option<Tick>,
+    },
 
     // ----- The picture's treatments -----
     /// `setClipCutout`: the background taken away, or not.
@@ -1018,13 +1044,17 @@ impl Command {
             Command::SetCaptionLook { .. } => "Restyle captions",
             Command::SetClipKey { .. }
             | Command::SetEffectKey { .. }
-            | Command::SetMaskKey { .. } => "Add key",
+            | Command::SetMaskKey { .. }
+            | Command::SetMaskPath { at: Some(_), .. } => "Add key",
+            Command::SetMaskPath { .. } => "Edit mask path",
             Command::ClearClipKey { .. }
             | Command::ClearEffectKey { .. }
             | Command::ClearMaskKey { .. } => "Remove key",
             Command::ClearClipKeys { .. }
             | Command::ClearEffectKeys { .. }
-            | Command::ClearMaskKeys { .. } => "Remove keys",
+            | Command::ClearMaskKeys { .. }
+            | Command::ClearMaskPathKey { at: None, .. } => "Remove keys",
+            Command::ClearMaskPathKey { .. } => "Remove key",
             Command::SetClipCutout { .. } => "Remove background",
             Command::SetClipStabilize { .. } => "Stabilize",
             Command::SetClipVoice { .. } => "Isolate voice",
@@ -1389,6 +1419,14 @@ impl Ed<'_> {
             C::ClearMaskKeys { item, mask, number } => {
                 self.clear_mask_key(*item, *mask, *number, None)
             }
+            C::SetMaskPath {
+                item,
+                mask,
+                at,
+                points,
+                ease,
+            } => self.set_mask_path(*item, *mask, *at, points, ease),
+            C::ClearMaskPathKey { item, mask, at } => self.clear_mask_path_key(*item, *mask, *at),
             C::SetClipCutout { item, cutout } => self.set_cutout(*item, cutout.as_ref()),
             C::SetClipStabilize { item, stabilize } => {
                 self.set_stabilize(*item, stabilize.as_ref())

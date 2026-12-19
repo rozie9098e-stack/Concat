@@ -676,6 +676,20 @@ export struct SelectedClipData {
 /// picture and not only the selected ones, so a press on the stage has a
 /// list to test against — the hit-test itself is Rust's, because a rotated
 /// box is not something a TouchArea can be the shape of.
+/// One pen anchor on the monitor: where it is, where its handles end
+/// (the anchor itself when that side is a corner), and whether it has
+/// handles at all. Fractions of the frame.
+export struct PenPointData {
+    x: float,
+    y: float,
+    in-x: float,
+    in-y: float,
+    out-x: float,
+    out-y: float,
+    has-in: bool,
+    has-out: bool,
+}
+
 export struct StageItemData {
     id: string,
     kind: ClipKind,
@@ -711,6 +725,13 @@ export struct StageItemData {
     mask-ry: float,
     mask-fx: float,
     mask-fy: float,
+    /// A pen mask's anchors and handle ends, in fractions of the frame;
+    /// empty for a shape. `mask` is 6 for the pen.
+    pen-points: [PenPointData],
+    /// The pen is drawing this mask now: its path is open.
+    pen-drawing: bool,
+    /// The anchor picked, or -1.
+    pen-selected: int,
     /// The picture can be cropped on the monitor - a video or a still,
     /// selected on its own - and is being cropped now: its grips trim, and
     /// the whole of its source is outlined around it.

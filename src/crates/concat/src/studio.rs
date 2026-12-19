@@ -67,7 +67,7 @@ mod beats;
 mod crop;
 mod masking;
 mod masks;
-use masking::{MaskFrame, MaskGrip};
+use masking::{MaskFrame, MaskGrip, PenFrame, PenPart};
 mod bin;
 mod chains;
 mod consolidate;
@@ -624,6 +624,23 @@ pub enum Gesture {
         frame: MaskFrame,
         from: (f64, f64),
     },
+    /// A grip of the selected clip's pen mask dragged - an anchor, a
+    /// handle, or the whole path's move, turn or feather: the path as
+    /// the press found it, placed in the frame, and the press in frame
+    /// pixels.
+    StagePen {
+        clip: String,
+        part: PenPart,
+        frame: Box<PenFrame>,
+        from: (f64, f64),
+    },
+    /// An anchor just laid down by the pen, its handles being pulled
+    /// out by the drag that follows the press; the path itself is the
+    /// studio's drawing, not yet the document's.
+    PenDraw {
+        clip: String,
+        index: usize,
+    },
     /// A brush on the stage: the stroke so far, in source fractions for
     /// the command it becomes and in stage fractions for the line drawn
     /// under the pointer meanwhile.
@@ -645,6 +662,17 @@ pub const BRUSHES: [model::BrushTool; 4] = [
     model::BrushTool::SmartEraser,
     model::BrushTool::Eraser,
 ];
+
+/// A pen path in the drawing: see `Studio::pen_drawing`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PenDrawing {
+    /// The clip the mask is on.
+    pub clip: String,
+    /// The mask's id, as the panels hold it.
+    pub mask: String,
+    /// The anchors laid down so far, in order.
+    pub points: Vec<model::PathPoint>,
+}
 
 /// A colour knob waiting for its colour off the picture: the clip it is on,
 /// the link in that clip's picture chain, and the knob's key.
@@ -1423,6 +1451,14 @@ pub struct Studio {
     /// `masks`. None, or an id the selected clip does not have, is its
     /// first.
     mask_focus: Option<String>,
+    /// A pen path being drawn on the monitor: the clip and mask it will
+    /// land on, and the anchors laid down so far. It is the studio's
+    /// until it is closed, when it becomes the mask's path in one
+    /// command; Escape puts it down and the mask keeps what it had.
+    pen_drawing: Option<PenDrawing>,
+    /// The pen anchor picked on the monitor, for Delete; none when the
+    /// path as a whole is what is held.
+    pen_point: Option<usize>,
     /// Voice isolation splitting a file, by the parts' folder: whether its
     /// model is still downloading, and how far it has got. One at a time,
     /// like the analyses.
@@ -3170,6 +3206,8 @@ impl Studio {
             stabilize_retry: HashSet::new(),
             failed_analyses: HashSet::new(),
             mask_focus: None,
+            pen_drawing: None,
+            pen_point: None,
             enhance_jobs: HashMap::new(),
             enhance_scale: 0.0,
             enhance_strength: concat_host::enhance::DEFAULT_STRENGTH,

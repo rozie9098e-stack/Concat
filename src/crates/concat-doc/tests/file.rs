@@ -11,8 +11,9 @@ mod fixture;
 use concat_doc::commands::{self, Command};
 use concat_doc::file::{self, Note, Refused};
 use concat_doc::model::{
-    Animated, CaptionLook, Content, Cover, Font, Item, ItemId, Lane, LaneId, MediaCut, MediaId,
-    Model, OrderKey, Sequence, SequenceId, SpeedPoint, TimeMap,
+    Animated, CaptionLook, Content, Cover, Entry, Font, Item, ItemId, Lane, LaneId, Mask, MaskId,
+    MaskSource, MediaCut, MediaId, Model, OrderKey, PathPoint, Sequence, SequenceId, SpeedPoint,
+    TimeMap,
 };
 use concat_doc::{Document, Origin};
 use edits::*;
@@ -525,7 +526,7 @@ fn what_a_later_build_wrote_is_kept_and_written_back() {
         r#""content":{"particles":{"count":300,"seed":"c38"}}"#,
         r#""c10":{"lane":"t5","start":705600000,"len":705600000,"content":{"media":{"media":"m3"}},"needs":["rigs"],"rig":{"bones":4}}"#,
         r#""content":"hologram""#,
-        r#""source":{"path":[[0,0],[1,1]]}"#,
+        r#""source":{"spline":[[0,0],[1,1]]}"#,
         r#""zoom":2.5"#,
         r#""zoom":{"level":3}"#,
         r#""derived":{"index":"c40"}"#,
@@ -658,4 +659,38 @@ fn a_cover_of_a_still_is_written_as_its_file() {
         notes[0].starts_with("the cover: kept as it was"),
         "{notes:?}"
     );
+}
+
+#[test]
+fn a_pen_mask_is_written_and_read_back() {
+    let doc = apply(&small(), |draft| {
+        let mask_id: MaskId = draft.mint().unwrap();
+        let mut mask = Mask::pen(mask_id);
+        if let MaskSource::Path { points } = &mut mask.source {
+            points.keys.push(concat_doc::model::Key::linear(
+                at(1.0),
+                vec![
+                    PathPoint::corner([0.1, -0.3]),
+                    PathPoint::smooth([0.3, 0.3], [-0.1, 0.0]),
+                    PathPoint::corner([-0.3, 0.3]),
+                ],
+            ));
+        }
+        let item_id = draft.items.iter().next().unwrap().0;
+        draft
+            .items
+            .update(item_id, |item| item.masks = vec![Entry::Known(mask)])
+            .unwrap();
+    });
+    let text = file::write(&doc);
+    assert!(text.contains("\"path\""), "{text}");
+    let back = open(&text);
+    assert_eq!(file::write(&back), text, "the same bytes again");
+    let item = back.tables().items.iter().next().unwrap().1;
+    let MaskSource::Path { points } = &item.masks[0].known().unwrap().source else {
+        panic!("a pen path");
+    };
+    assert_eq!(points.value.len(), 4);
+    assert_eq!(points.keys.len(), 1);
+    assert_eq!(points.keys[0].value.len(), 3);
 }

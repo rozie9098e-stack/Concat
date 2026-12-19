@@ -15,10 +15,10 @@
 //! mask pulled along with it, which a rotated outline here does not follow:
 //! the grips are placed for the unpulled picture. Rare, and said here.
 
-use concat_core::mask::{self, MaskShape, MaskUniform};
+use concat_core::mask::{self, MaskShape, MaskUniform, PathMask};
 use concat_doc::Tick;
 use concat_doc::commands::MaskNumber;
-use concat_doc::model::Mask;
+use concat_doc::model::{Mask, PathPoint};
 
 use super::Footprint;
 use crate::doc_view;
@@ -410,6 +410,350 @@ impl MaskFrame {
     }
 }
 
+/// One pen mask's path and numbers at one instant, as the monitor draws
+/// and drags them: its anchors at their ride's values, its whole path at
+/// its scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PenAt {
+    /// The anchors, fractions of the picture from its centre.
+    pub points: Vec<PathPoint>,
+    /// The centre's offset across, in the picture's width.
+    pub x: f64,
+    /// The same down the picture's height.
+    pub y: f64,
+    /// Clockwise degrees about the centre.
+    pub rotation: f64,
+    /// How soft the edge is.
+    pub feather: f64,
+    /// The factor the path is drawn at.
+    pub scale: f64,
+    /// Keeps the outside instead.
+    pub invert: bool,
+}
+
+impl PenAt {
+    /// `mask` at `at`, a tick of its item's content time. None for a mask
+    /// that is not a pen path.
+    pub fn of(mask: &Mask, at: Tick) -> Option<PenAt> {
+        let points = doc_view::path_points_at(mask, at)?;
+        let value = |number| doc_view::mask_value_at(mask, number, at);
+        Some(PenAt {
+            points,
+            x: value(MaskNumber::X),
+            y: value(MaskNumber::Y),
+            rotation: value(MaskNumber::Rotation),
+            feather: value(MaskNumber::Feather),
+            scale: value(MaskNumber::Scale).max(0.001),
+            invert: mask.invert,
+        })
+    }
+
+    /// The engine's path with these anchors and numbers, scaled as drawn.
+    pub fn engine(&self) -> PathMask {
+        PathMask {
+            points: self
+                .points
+                .iter()
+                .map(|point| mask::PathPoint {
+                    anchor: point.anchor,
+                    handle_in: point.handle_in,
+                    handle_out: point.handle_out,
+                })
+                .collect(),
+            x: self.x,
+            y: self.y,
+            rotation: self.rotation,
+            feather: self.feather,
+            invert: self.invert,
+        }
+        .scaled(self.scale)
+    }
+}
+
+/// Which part of a pen path a drag holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PenPart {
+    /// The whole mask: it moves.
+    Move,
+    /// The handle under the path: the turn.
+    Rotate,
+    /// The handle above the path: the softness.
+    Feather,
+    /// An anchor, by its place.
+    Anchor(usize),
+    /// An anchor's handle in, by the anchor's place.
+    HandleIn(usize),
+    /// An anchor's handle out, by the anchor's place.
+    HandleOut(usize),
+}
+
+/// A pen mask placed in the frame, as [`MaskFrame`] places a shape: the
+/// picture it sits on, and the path at one instant. An anchor's place in
+/// frame pixels is the mask's centre plus the anchor - scaled, in the
+/// picture's own size - turned by the picture's turn and the mask's,
+/// which is where the engine's flattened path puts it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PenFrame {
+    /// The path and its numbers, keyed ones at their ride's value.
+    pub pen: PenAt,
+    /// The picture's centre, in frame pixels.
+    picture: (f64, f64),
+    /// The picture's turn, radians.
+    picture_turn: f64,
+    /// The picture's size as drawn, in frame pixels.
+    size: (f64, f64),
+    /// The picture's shorter side as drawn, in frame pixels.
+    short: f64,
+    /// The frame's size, for turning pixels into fractions.
+    frame: (f64, f64),
+}
+
+impl PenFrame {
+    /// The pen mask on a picture whose box in the frame is `footprint`,
+    /// in a frame `frame` pixels; `stretch` as [`MaskFrame::new`].
+    pub fn new(
+        pen: PenAt,
+        footprint: &Footprint,
+        frame: (u32, u32),
+        stretch: (f64, f64),
+    ) -> PenFrame {
+        let (width, height) = (f64::from(frame.0), f64::from(frame.1));
+        let size = (footprint.w * width, footprint.h * height);
+        let short = (size.0 / stretch.0.max(1e-6))
+            .min(size.1 / stretch.1.max(1e-6))
+            .max(1.0);
+        PenFrame {
+            pen,
+            picture: (footprint.cx * width, footprint.cy * height),
+            picture_turn: footprint.rotation.to_radians(),
+            size,
+            short,
+            frame: (width, height),
+        }
+    }
+
+    /// The mask's centre, in frame pixels.
+    pub fn centre(&self) -> (f64, f64) {
+        let along = (self.pen.x * self.size.0, self.pen.y * self.size.1);
+        let (sin, cos) = self.picture_turn.sin_cos();
+        (
+            self.picture.0 + along.0 * cos - along.1 * sin,
+            self.picture.1 + along.0 * sin + along.1 * cos,
+        )
+    }
+
+    /// The mask's whole turn in the frame: the picture's and its own.
+    fn turn(&self) -> f64 {
+        self.picture_turn + self.pen.rotation.to_radians()
+    }
+
+    /// A point in anchor space - a fraction of the picture from the
+    /// mask's centre, before its scale - in frame pixels.
+    pub fn point(&self, at: [f64; 2]) -> (f64, f64) {
+        let (cx, cy) = self.centre();
+        let local = (
+            at[0] * self.pen.scale * self.size.0,
+            at[1] * self.pen.scale * self.size.1,
+        );
+        let (sin, cos) = self.turn().sin_cos();
+        (
+            cx + local.0 * cos - local.1 * sin,
+            cy + local.0 * sin + local.1 * cos,
+        )
+    }
+
+    /// A frame pixel in anchor space: the inverse of `point`, which is
+    /// what a press or a drag on the monitor means as an anchor.
+    pub fn anchor_at(&self, at: (f64, f64)) -> [f64; 2] {
+        let (cx, cy) = self.centre();
+        let (dx, dy) = (at.0 - cx, at.1 - cy);
+        let (sin, cos) = self.turn().sin_cos();
+        [
+            (dx * cos + dy * sin) / (self.pen.scale * self.size.0.max(1.0)),
+            (-dx * sin + dy * cos) / (self.pen.scale * self.size.1.max(1.0)),
+        ]
+    }
+
+    /// Every anchor in frame pixels, in order.
+    pub fn anchors(&self) -> Vec<(f64, f64)> {
+        self.pen
+            .points
+            .iter()
+            .map(|point| self.point(point.anchor))
+            .collect()
+    }
+
+    /// Every anchor's handles in frame pixels: the handle in, then out,
+    /// each none for a corner that side.
+    pub fn handles(&self) -> Vec<(Option<(f64, f64)>, Option<(f64, f64)>)> {
+        self.pen
+            .points
+            .iter()
+            .map(|point| {
+                let end = |handle: Option<[f64; 2]>| {
+                    handle.map(|handle| {
+                        self.point([point.anchor[0] + handle[0], point.anchor[1] + handle[1]])
+                    })
+                };
+                (end(point.handle_in), end(point.handle_out))
+            })
+            .collect()
+    }
+
+    /// The move, turn and feather grips, in frame pixels: the centre,
+    /// below the path's bounds and above them, as a shape's stand.
+    pub fn grips(&self) -> [(f64, f64); 3] {
+        let (mut top, mut bottom) = (f64::MAX, f64::MIN);
+        for point in &self.pen.points {
+            top = top.min(point.anchor[1]);
+            bottom = bottom.max(point.anchor[1]);
+        }
+        if !top.is_finite() {
+            (top, bottom) = (-0.33, 0.33);
+        }
+        let stem = (self.short * 0.08).max(12.0) / (self.pen.scale * self.size.1.max(1.0));
+        let feather = self.pen.feather * self.short * 0.5 / (self.pen.scale * self.size.1.max(1.0));
+        [
+            self.centre(),
+            self.point([0.0, bottom + stem * 1.6]),
+            self.point([0.0, top - feather / 2.0 - stem]),
+        ]
+    }
+
+    /// A point of the frame as the overlay's path takes it.
+    fn path_point(&self, at: (f64, f64)) -> String {
+        format!(
+            "{:.2} {:.2}",
+            at.0 / self.frame.0 * 1000.0,
+            at.1 / self.frame.1 * 1000.0
+        )
+    }
+
+    /// The path sampled in frame pixels, segment by segment; closed
+    /// joins the last anchor back to the first, open is a path still
+    /// being drawn.
+    pub fn sampled(&self, closed: bool) -> Vec<(f64, f64)> {
+        let engine = self.pen.engine();
+        let count = engine.points.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let segments = if closed {
+            count
+        } else {
+            count.saturating_sub(1)
+        };
+        let mut out = Vec::new();
+        for from in 0..segments {
+            let curved = engine.points[from].handle_out.is_some()
+                || engine.points[(from + 1) % count].handle_in.is_some();
+            let steps = if curved { 24 } else { 1 };
+            for step in 0..steps {
+                if let Some(at) = engine.segment_point(from, step as f64 / steps as f64) {
+                    // The engine's points are scaled; back to anchor space.
+                    out.push(self.point([at[0] / self.pen.scale, at[1] / self.pen.scale]));
+                }
+            }
+        }
+        if !closed {
+            out.push(self.point(self.pen.points[count - 1].anchor));
+        }
+        out
+    }
+
+    /// The outline as path commands on the overlay's thousand-unit box.
+    pub fn outline(&self, closed: bool) -> String {
+        let mut out = String::new();
+        for (index, at) in self.sampled(closed).into_iter().enumerate() {
+            let verb = if index == 0 { "M" } else { "L" };
+            out.push_str(&format!("{verb} {} ", self.path_point(at)));
+        }
+        if closed && !out.is_empty() {
+            out.push('Z');
+        }
+        out
+    }
+
+    /// The segment nearest a frame pixel, and where along it, when it is
+    /// within `reach` pixels: what a press on the path's edge means -
+    /// a new anchor there.
+    pub fn segment_near(&self, at: (f64, f64), reach: f64) -> Option<(usize, f64)> {
+        let engine = self.pen.engine();
+        let count = engine.points.len();
+        let mut best: Option<(usize, f64, f64)> = None;
+        for from in 0..count {
+            for step in 0..=24 {
+                let t = step as f64 / 24.0;
+                let Some(on) = engine.segment_point(from, t) else {
+                    continue;
+                };
+                let px = self.point([on[0] / self.pen.scale, on[1] / self.pen.scale]);
+                let away = (px.0 - at.0).hypot(px.1 - at.1);
+                if best.is_none_or(|(_, _, held)| away < held) {
+                    best = Some((from, t, away));
+                }
+            }
+        }
+        best.filter(|(_, _, away)| *away <= reach)
+            .map(|(from, t, _)| (from, t))
+    }
+
+    /// Whether a frame pixel is inside the closed path: a press there
+    /// drags the whole mask.
+    pub fn inside(&self, at: (f64, f64)) -> bool {
+        let points: Vec<[f32; 2]> = self
+            .sampled(true)
+            .into_iter()
+            .map(|(x, y)| [x as f32, y as f32])
+            .collect();
+        points.len() >= 3 && mask::polygon_distance(&points, [at.0 as f32, at.1 as f32]) < 0.0
+    }
+
+    /// The mask's numbers after a move, turn or feather drag from `from`
+    /// to `to`, frame pixels; `self` is the mask as the press found it.
+    /// The anchors do not move: the centre, turn and softness do, as a
+    /// shape's grips move them.
+    pub fn dragged_numbers(&self, part: PenPart, from: (f64, f64), to: (f64, f64)) -> PenAt {
+        let mut next = self.pen.clone();
+        match part {
+            PenPart::Move => {
+                let (cx, cy) = self.centre();
+                let moved = (
+                    cx + to.0 - from.0 - self.picture.0,
+                    cy + to.1 - from.1 - self.picture.1,
+                );
+                let (sin, cos) = self.picture_turn.sin_cos();
+                let along = (
+                    moved.0 * cos + moved.1 * sin,
+                    -moved.0 * sin + moved.1 * cos,
+                );
+                next.x = (along.0 / self.size.0.max(1.0)).clamp(-1.0, 1.0);
+                next.y = (along.1 / self.size.1.max(1.0)).clamp(-1.0, 1.0);
+            }
+            PenPart::Rotate => {
+                let (cx, cy) = self.centre();
+                let swept = (to.1 - cy).atan2(to.0 - cx) - (from.1 - cy).atan2(from.0 - cx);
+                let turned = self.pen.rotation + swept.to_degrees();
+                next.rotation = (turned + 180.0).rem_euclid(360.0) - 180.0;
+            }
+            PenPart::Feather => {
+                // Up the mask's own axis is softer, as a shape's is.
+                let pulled = self.anchor_at(from)[1] - self.anchor_at(to)[1];
+                next.feather = (self.pen.feather
+                    + pulled * self.pen.scale * self.size.1 / (self.short * 0.5))
+                    .clamp(0.0, 1.0);
+            }
+            PenPart::Anchor(_) | PenPart::HandleIn(_) | PenPart::HandleOut(_) => {}
+        }
+        next
+    }
+
+    /// A point of the frame in pixels, as the overlay's fractions.
+    pub fn fraction(&self, at: (f64, f64)) -> (f32, f32) {
+        ((at.0 / self.frame.0) as f32, (at.1 / self.frame.1) as f32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +854,33 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    fn pen_placed() -> PenFrame {
+        let mask = Mask::pen(doc_view::new_mask_id());
+        let pen = PenAt::of(&mask, Tick::ZERO).expect("a pen mask");
+        PenFrame::new(pen, &whole(), (200, 100), (1.0, 1.0))
+    }
+
+    #[test]
+    fn a_pen_anchor_lands_where_the_engine_flattens_it() {
+        let frame = pen_placed();
+        // The top anchor of the starting rounded square: a third of the
+        // picture's height above the middle of a 200 by 100 frame.
+        let anchors = frame.anchors();
+        assert!((anchors[0].0 - 100.0).abs() < 1e-9);
+        assert!((anchors[0].1 - (50.0 - 100.0 / 3.0)).abs() < 1e-9);
+        // And a press there reads back as that anchor.
+        let back = frame.anchor_at(anchors[0]);
+        assert!(back[0].abs() < 1e-9 && (back[1] + 1.0 / 3.0).abs() < 1e-9);
+        assert!(frame.inside((100.0, 50.0)));
+        assert!(!frame.inside((2.0, 2.0)));
+        assert!(frame.outline(true).ends_with('Z'));
+        assert!(!frame.outline(false).ends_with('Z'));
+        // A press on the right edge finds its segment.
+        let (segment, _) = frame
+            .segment_near((100.0 + 200.0 / 3.0, 58.0), 6.0)
+            .expect("near");
+        assert_eq!(segment, 1);
     }
 }

@@ -110,8 +110,50 @@ pub enum MaskSource {
         /// How round a box's corners are, from 0 to 1.
         roundness: Animated<f64>,
     },
+    /// A pen path: a closed Bézier outline, keyed whole for
+    /// rotoscoping. Its anchors are fractions of the picture from its
+    /// centre; the mask's own x, y, scale and rotation move, grow and
+    /// turn the whole path, as they do a shape's box.
+    Path {
+        /// The anchors, and their keys.
+        points: Animated<Vec<PathPoint>>,
+    },
     /// A source this build does not know.
     Unknown(Raw),
+}
+
+/// One anchor of a pen path. The anchor is a fraction of the picture
+/// from its centre - across in widths, down in heights - and a handle
+/// is an offset from its anchor in the same fractions. No handle is a
+/// corner.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PathPoint {
+    /// The anchor.
+    pub anchor: [f64; 2],
+    /// The handle shaping the curve into this anchor, relative to it.
+    pub handle_in: Option<[f64; 2]>,
+    /// The handle shaping the curve out of this anchor, relative to it.
+    pub handle_out: Option<[f64; 2]>,
+}
+
+impl PathPoint {
+    /// A corner at `anchor`.
+    pub fn corner(anchor: [f64; 2]) -> PathPoint {
+        PathPoint {
+            anchor,
+            handle_in: None,
+            handle_out: None,
+        }
+    }
+
+    /// A smooth point at `anchor` with `handle` out and its mirror in.
+    pub fn smooth(anchor: [f64; 2], handle: [f64; 2]) -> PathPoint {
+        PathPoint {
+            anchor,
+            handle_in: Some([-handle[0], -handle[1]]),
+            handle_out: Some(handle),
+        }
+    }
 }
 
 /// How a mask joins the masks above it.
@@ -171,6 +213,25 @@ impl Mask {
             expand: Animated::fixed(0.0),
             opacity: Animated::fixed(1.0),
             residual: Residual::default(),
+        }
+    }
+    /// A pen mask in the middle, adding, at full strength, with a hard
+    /// edge: a rounded square two thirds of the picture across, which
+    /// the pen then redraws. The most anchors a path may hold is the
+    /// engine's cap, checked with the rest of the model.
+    pub fn pen(id: MaskId) -> Mask {
+        let r = 1.0 / 3.0;
+        let h = r * 0.55;
+        Mask {
+            source: MaskSource::Path {
+                points: Animated::fixed(vec![
+                    PathPoint::smooth([0.0, -r], [h, 0.0]),
+                    PathPoint::smooth([r, 0.0], [0.0, h]),
+                    PathPoint::smooth([0.0, r], [-h, 0.0]),
+                    PathPoint::smooth([-r, 0.0], [0.0, -h]),
+                ]),
+            },
+            ..Mask::circle(id)
         }
     }
 }

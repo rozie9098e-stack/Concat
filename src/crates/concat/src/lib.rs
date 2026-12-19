@@ -2272,6 +2272,18 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             let Some(chord) = chord else {
                 return;
             };
+            // Escape puts a pen drawing down, and Enter closes it, before
+            // either means anything else.
+            if chord == "escape" && shell.studio.borrow_mut().pen_escape() {
+                handled = true;
+                shell.studio.borrow().publish(&app, &shell.models);
+                return;
+            }
+            if chord == "return" && shell.studio.borrow_mut().pen_enter() {
+                handled = true;
+                shell.studio.borrow().publish(&app, &shell.models);
+                return;
+            }
             // Escape puts an armed eyedropper down before it means anything
             // else.
             if chord == "escape" && shell.studio.borrow_mut().cancel_colour_pick() {

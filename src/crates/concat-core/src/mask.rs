@@ -199,6 +199,418 @@ impl ShapeMask {
     }
 }
 
+/// One anchor of a pen mask: where it sits, and the Bézier handles that
+/// shape the curve into and out of it. The anchor is a fraction of the
+/// picture from its centre - across in widths, down in heights, so
+/// `[-0.5, -0.5]` is the picture's top-left corner - and a handle is an
+/// offset from its anchor in the same fractions. No handle is a corner:
+/// the curve arrives or leaves in a straight line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PathPoint {
+    /// The anchor, as a fraction of the picture from its centre.
+    pub anchor: [f64; 2],
+    /// The handle shaping the curve into this anchor, relative to it.
+    pub handle_in: Option<[f64; 2]>,
+    /// The handle shaping the curve out of this anchor, relative to it.
+    pub handle_out: Option<[f64; 2]>,
+}
+
+impl PathPoint {
+    /// A corner at `anchor`: no handles, straight lines both ways.
+    pub fn corner(anchor: [f64; 2]) -> PathPoint {
+        PathPoint {
+            anchor,
+            handle_in: None,
+            handle_out: None,
+        }
+    }
+
+    /// A smooth point at `anchor` whose handles are `handle` out and its
+    /// mirror in, so the curve runs through without a kink.
+    pub fn smooth(anchor: [f64; 2], handle: [f64; 2]) -> PathPoint {
+        PathPoint {
+            anchor,
+            handle_in: Some([-handle[0], -handle[1]]),
+            handle_out: Some(handle),
+        }
+    }
+
+    /// Whether either handle is pulled out.
+    pub fn is_smooth(&self) -> bool {
+        self.handle_in.is_some() || self.handle_out.is_some()
+    }
+
+    /// Every number finite.
+    fn finite(&self) -> bool {
+        self.anchor.iter().all(|v| v.is_finite())
+            && [self.handle_in, self.handle_out]
+                .into_iter()
+                .flatten()
+                .all(|h| h.iter().all(|v| v.is_finite()))
+    }
+
+    /// This point `t` of the way to `other`; a handle only one of them
+    /// has grows out of (or shrinks into) the anchor.
+    fn lerp(&self, other: &PathPoint, t: f64) -> PathPoint {
+        let mix = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let handle = |a: Option<[f64; 2]>, b: Option<[f64; 2]>| match (a, b) {
+            (None, None) => None,
+            (a, b) => Some(mix(a.unwrap_or([0.0, 0.0]), b.unwrap_or([0.0, 0.0]))),
+        };
+        PathPoint {
+            anchor: mix(self.anchor, other.anchor),
+            handle_in: handle(self.handle_in, other.handle_in),
+            handle_out: handle(self.handle_out, other.handle_out),
+        }
+    }
+}
+
+/// A freeform mask drawn with the pen: a closed Bézier path that keeps
+/// what it covers. The points are as [`PathPoint`] says; `x`, `y` and
+/// `rotation` move and turn the whole path about its centre the way they
+/// do a shape's box, so dragging the mask, its keys and its scale all
+/// mean the same thing for either kind.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PathMask {
+    /// The anchors, in order around the closed path.
+    pub points: Vec<PathPoint>,
+    /// The centre's offset from the picture's centre, in fractions of
+    /// the picture's width; positive is right.
+    pub x: f64,
+    /// The same down the picture's height; positive is down.
+    pub y: f64,
+    /// Clockwise degrees about the centre.
+    pub rotation: f64,
+    /// How soft the edge is, `0..=1`, as a shape's feather.
+    pub feather: f64,
+    /// Keeps the outside of the path instead of the inside.
+    pub invert: bool,
+}
+
+impl Default for PathMask {
+    /// A rounded square in the middle, two thirds of the picture across:
+    /// what a pen mask starts as before anyone draws on it.
+    fn default() -> Self {
+        let r = 1.0 / 3.0;
+        let h = r * 0.55;
+        PathMask {
+            points: vec![
+                PathPoint::smooth([0.0, -r], [h, 0.0]),
+                PathPoint::smooth([r, 0.0], [0.0, h]),
+                PathPoint::smooth([0.0, r], [-h, 0.0]),
+                PathPoint::smooth([-r, 0.0], [0.0, -h]),
+            ],
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            feather: 0.0,
+            invert: false,
+        }
+    }
+}
+
+impl PathMask {
+    /// The most anchors one pen mask holds. The mask pass packs a
+    /// flattened path per mask; this is what keeps that packing - and
+    /// a keyframed path's interpolation - bounded.
+    pub const MAX_POINTS: usize = 64;
+
+    /// The most straight pieces one path is flattened into for the mask
+    /// pass, however many anchors it has.
+    pub const MAX_FLAT: usize = 128;
+
+    /// A path through `points`, unmoved, with a hard edge.
+    pub fn new(points: Vec<PathPoint>) -> PathMask {
+        PathMask {
+            points,
+            ..PathMask::default()
+        }
+    }
+
+    /// Whether this path can cut: at least three anchors, at most
+    /// [`PathMask::MAX_POINTS`], every number finite. One that cannot
+    /// is left out of the stack rather than cutting wrongly.
+    pub fn is_valid(&self) -> bool {
+        (3..=Self::MAX_POINTS).contains(&self.points.len())
+            && self.points.iter().all(PathPoint::finite)
+            && [self.x, self.y, self.rotation, self.feather]
+                .iter()
+                .all(|v| v.is_finite())
+    }
+
+    /// The cubic segment from anchor `from` to the next anchor, as its
+    /// four control points in picture fractions, the mask's own offset
+    /// and turn not applied: what the monitor draws and hit-tests.
+    pub fn segment(&self, from: usize) -> Option<[[f64; 2]; 4]> {
+        let n = self.points.len();
+        if n < 2 || from >= n {
+            return None;
+        }
+        let a = &self.points[from];
+        let b = &self.points[(from + 1) % n];
+        let out = a.handle_out.unwrap_or([0.0, 0.0]);
+        let into = b.handle_in.unwrap_or([0.0, 0.0]);
+        Some([
+            a.anchor,
+            [a.anchor[0] + out[0], a.anchor[1] + out[1]],
+            [b.anchor[0] + into[0], b.anchor[1] + into[1]],
+            b.anchor,
+        ])
+    }
+
+    /// A point on segment `from` at `t` along it, in picture fractions.
+    pub fn segment_point(&self, from: usize, t: f64) -> Option<[f64; 2]> {
+        let [p0, p1, p2, p3] = self.segment(from)?;
+        Some(cubic(p0, p1, p2, p3, t.clamp(0.0, 1.0)))
+    }
+
+    /// Split segment `from` at `t`, putting a new anchor there with the
+    /// curve unchanged (de Casteljau). False at the point cap or for a
+    /// segment that is not there.
+    pub fn insert_point(&mut self, from: usize, t: f64) -> bool {
+        if self.points.len() >= Self::MAX_POINTS {
+            return false;
+        }
+        let Some([p0, p1, p2, p3]) = self.segment(from) else {
+            return false;
+        };
+        let t = t.clamp(0.05, 0.95);
+        let mix = |a: [f64; 2], b: [f64; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let (q0, q1, q2) = (mix(p0, p1), mix(p1, p2), mix(p2, p3));
+        let (r0, r1) = (mix(q0, q1), mix(q1, q2));
+        let at = mix(r0, r1);
+        let rel = |p: [f64; 2], anchor: [f64; 2]| {
+            let d = [p[0] - anchor[0], p[1] - anchor[1]];
+            (d[0].abs() > 1e-9 || d[1].abs() > 1e-9).then_some(d)
+        };
+        self.points[from].handle_out = rel(q0, p0);
+        let next = (from + 1) % self.points.len();
+        self.points[next].handle_in = rel(q2, p3);
+        self.points.insert(
+            from + 1,
+            PathPoint {
+                anchor: at,
+                handle_in: rel(r0, at),
+                handle_out: rel(r1, at),
+            },
+        );
+        true
+    }
+
+    /// Take anchor `at` off. False when three anchors is all there is:
+    /// a path of two is not a shape.
+    pub fn remove_point(&mut self, at: usize) -> bool {
+        if self.points.len() <= 3 || at >= self.points.len() {
+            return false;
+        }
+        self.points.remove(at);
+        true
+    }
+
+    /// Corner to smooth or back: a corner gains handles along the line
+    /// from its neighbours, a smooth point loses both.
+    pub fn toggle_smooth(&mut self, at: usize) -> bool {
+        let n = self.points.len();
+        if at >= n {
+            return false;
+        }
+        if self.points[at].is_smooth() {
+            self.points[at].handle_in = None;
+            self.points[at].handle_out = None;
+            return true;
+        }
+        if n < 3 {
+            return false;
+        }
+        let prev = self.points[(at + n - 1) % n].anchor;
+        let next = self.points[(at + 1) % n].anchor;
+        let handle = [(next[0] - prev[0]) / 6.0, (next[1] - prev[1]) / 6.0];
+        self.points[at].handle_in = Some([-handle[0], -handle[1]]);
+        self.points[at].handle_out = Some(handle);
+        true
+    }
+
+    /// This path scaled about the picture's centre by `factor`, as a
+    /// shape's box is scaled about its own: anchors move out from the
+    /// middle, handles grow, and the mask's offset still moves the whole
+    /// path when it is flattened.
+    pub fn scaled(&self, factor: f64) -> PathMask {
+        let mut out = self.clone();
+        for point in &mut out.points {
+            point.anchor = [point.anchor[0] * factor, point.anchor[1] * factor];
+            for h in [&mut point.handle_in, &mut point.handle_out]
+                .into_iter()
+                .flatten()
+            {
+                *h = [h[0] * factor, h[1] * factor];
+            }
+        }
+        out
+    }
+
+    /// This path `t` of the way to `other`, for a keyframed path: point
+    /// by point when both have the same anchors, and holding this one's
+    /// points when they do not - a path that gained an anchor between
+    /// keys jumps at the later key rather than morphing wrongly.
+    pub fn interpolate(&self, other: &PathMask, t: f64) -> PathMask {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        PathMask {
+            points: interpolate_points(&self.points, &other.points, t),
+            x: mix(self.x, other.x),
+            y: mix(self.y, other.y),
+            rotation: mix(self.rotation, other.rotation),
+            feather: mix(self.feather, other.feather),
+            invert: if t >= 1.0 { other.invert } else { self.invert },
+        }
+    }
+
+    /// The path flattened to a polygon in the picture's shorter-side
+    /// units - the space a shape's distance is measured in - with the
+    /// mask's offset and turn applied. `aspect_w` and `aspect_h` are
+    /// the picture's sides over its shorter one. At most
+    /// [`PathMask::MAX_FLAT`] points: a curve is sampled evenly, a
+    /// straight segment is one piece.
+    pub fn flattened(&self, aspect_w: f32, aspect_h: f32) -> Vec<[f32; 2]> {
+        let n = self.points.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let centre = [self.x * f64::from(aspect_w), self.y * f64::from(aspect_h)];
+        let place = |p: [f64; 2]| -> [f32; 2] {
+            let dx = (p[0] + self.x) * f64::from(aspect_w) - centre[0];
+            let dy = (p[1] + self.y) * f64::from(aspect_h) - centre[1];
+            [
+                (centre[0] + dx * cos - dy * sin) as f32,
+                (centre[1] + dx * sin + dy * cos) as f32,
+            ]
+        };
+        let per_segment = (Self::MAX_FLAT / n).max(1);
+        let mut out = Vec::with_capacity(n * per_segment);
+        for from in 0..n {
+            let Some([p0, p1, p2, p3]) = self.segment(from) else {
+                continue;
+            };
+            let curved = self.points[from].handle_out.is_some()
+                || self.points[(from + 1) % n].handle_in.is_some();
+            let steps = if curved { per_segment } else { 1 };
+            for step in 0..steps {
+                out.push(place(cubic(p0, p1, p2, p3, step as f64 / steps as f64)));
+            }
+        }
+        out
+    }
+
+    /// How much of the picture is kept at `u`, `v`, as
+    /// [`ShapeMask::coverage`]. A path that cannot cut keeps all of it.
+    pub fn coverage(&self, u: f32, v: f32, width: f32, height: f32, pixel: f32) -> f32 {
+        if !self.is_valid() {
+            return 1.0;
+        }
+        let short = width.min(height).max(1.0);
+        let (aspect_w, aspect_h) = (width / short, height / short);
+        let points = self.flattened(aspect_w, aspect_h);
+        let p = [(u - 0.5) * aspect_w, (v - 0.5) * aspect_h];
+        let band = (self.feather.clamp(0.0, 1.0) as f32 * 0.5).max(pixel.max(1e-6));
+        let d = polygon_distance(&points, p);
+        let kept = 1.0 - smoothstep(-band * 0.5, band * 0.5, d);
+        if self.invert { 1.0 - kept } else { kept }
+    }
+}
+
+/// `a`'s points `t` of the way to `b`'s, or `a`'s held when the counts
+/// differ; see [`PathMask::interpolate`].
+pub fn interpolate_points(a: &[PathPoint], b: &[PathPoint], t: f64) -> Vec<PathPoint> {
+    if a.len() != b.len() {
+        return a.to_vec();
+    }
+    let t = t.clamp(0.0, 1.0);
+    a.iter().zip(b).map(|(a, b)| a.lerp(b, t)).collect()
+}
+
+/// A cubic Bézier at `t`.
+fn cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    [
+        a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+        a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+    ]
+}
+
+/// The signed distance from `p` to a closed polygon, in the polygon's
+/// own units: negative inside (nonzero winding), the shader's
+/// `mask_path_distance` line for line.
+pub fn polygon_distance(points: &[[f32; 2]], p: [f32; 2]) -> f32 {
+    if points.len() < 3 {
+        return -1.0;
+    }
+    let mut nearest = f32::MAX;
+    let mut winding = 0i32;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let ba = [b[0] - a[0], b[1] - a[1]];
+        let pa = [p[0] - a[0], p[1] - a[1]];
+        let t = if dot2(ba) > 0.0 {
+            (pa[0] * ba[0] + pa[1] * ba[1]) / dot2(ba)
+        } else {
+            0.0
+        }
+        .clamp(0.0, 1.0);
+        let d = [pa[0] - ba[0] * t, pa[1] - ba[1] * t];
+        nearest = nearest.min(dot2(d).sqrt());
+        // The winding number: an upward edge crossing the horizontal
+        // through p to its right winds one way, a downward one back.
+        let cross = ba[0] * pa[1] - ba[1] * pa[0];
+        if a[1] <= p[1] {
+            if b[1] > p[1] && cross > 0.0 {
+                winding += 1;
+            }
+        } else if b[1] <= p[1] && cross < 0.0 {
+            winding -= 1;
+        }
+    }
+    if winding != 0 { -nearest } else { nearest }
+}
+
+/// What a mask is drawn from: one of the analytic shapes, or a pen path.
+#[derive(Clone, PartialEq, Debug)]
+pub enum MaskKind {
+    /// A shape in a box.
+    Shape(ShapeMask),
+    /// A closed Bézier path.
+    Path(PathMask),
+}
+
+impl MaskKind {
+    /// The shape, when this is one.
+    pub fn as_shape(&self) -> Option<&ShapeMask> {
+        match self {
+            MaskKind::Shape(shape) => Some(shape),
+            MaskKind::Path(_) => None,
+        }
+    }
+
+    /// The path, when this is one.
+    pub fn as_path(&self) -> Option<&PathMask> {
+        match self {
+            MaskKind::Shape(_) => None,
+            MaskKind::Path(path) => Some(path),
+        }
+    }
+
+    /// Whether this mask can cut at all: a shape always can, a path
+    /// only when it is a shape (see [`PathMask::is_valid`]).
+    fn cuts(&self) -> bool {
+        match self {
+            MaskKind::Shape(_) => true,
+            MaskKind::Path(path) => path.is_valid(),
+        }
+    }
+}
+
 /// How a mask joins the masks above it in its clip's list, the way a
 /// compositor's masks always have: the first one that cuts starts from
 /// nothing kept when it adds and from everything kept otherwise.
@@ -254,12 +666,12 @@ impl MaskMode {
     }
 }
 
-/// One mask of a clip's list at one instant: its shape and how it joins
-/// the ones above it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// One mask of a clip's list at one instant: what it is drawn from and
+/// how it joins the ones above it.
+#[derive(Clone, PartialEq, Debug)]
 pub struct StackedMask {
-    /// The shape, its feather and its invert.
-    pub shape: ShapeMask,
+    /// The shape or path, its feather and its invert.
+    pub kind: MaskKind,
     /// How it joins the masks above it.
     pub mode: MaskMode,
     /// How much it counts, `0..=1`: a subtracting mask at half takes away
@@ -274,7 +686,17 @@ impl StackedMask {
     /// A shape that adds, at full strength, its edge where it is drawn.
     pub fn adding(shape: ShapeMask) -> StackedMask {
         StackedMask {
-            shape,
+            kind: MaskKind::Shape(shape),
+            mode: MaskMode::Add,
+            opacity: 1.0,
+            expand: 0.0,
+        }
+    }
+
+    /// A pen path that adds, at full strength, its edge where drawn.
+    pub fn adding_path(path: PathMask) -> StackedMask {
+        StackedMask {
+            kind: MaskKind::Path(path),
             mode: MaskMode::Add,
             opacity: 1.0,
             expand: 0.0,
@@ -290,15 +712,21 @@ pub struct MaskStack {
     pub masks: Vec<StackedMask>,
 }
 
-/// A stack packed as the mask pass takes it: a header and four
-/// four-vectors a mask, the first three a [`MaskUniform`] and the fourth
-/// the mode, the opacity and the expansion.
+/// A stack packed as the mask pass takes it: a header, four
+/// four-vectors a mask - the first three a [`MaskUniform`] for a shape,
+/// or for a path its code, invert and feather band, where its flattened
+/// points start in `points` and how many there are, and the picture's
+/// sides over its shorter one; the fourth the mode, the opacity and
+/// the expansion - then every path's flattened points, in shorter-side
+/// units.
 #[derive(Clone, PartialEq, Debug)]
 pub struct StackUniform {
     /// How many masks follow, then three spares.
     pub header: [f32; 4],
     /// Four four-vectors a mask.
     pub masks: Vec<[[f32; 4]; 4]>,
+    /// The pen paths' flattened points, mask after mask.
+    pub points: Vec<[f32; 2]>,
 }
 
 impl MaskStack {
@@ -306,9 +734,16 @@ impl MaskStack {
     /// room for this many; past it, the rest are left out.
     pub const MAX: usize = 8;
 
+    /// The most flattened path points one stack packs: every mask a
+    /// pen path at its flattest. The mask pass's uniform has room for
+    /// this many, two to a four-vector.
+    pub const MAX_POINTS: usize = Self::MAX * PathMask::MAX_FLAT;
+
     /// Whether anything in the stack cuts the picture.
     pub fn cuts(&self) -> bool {
-        self.masks.iter().any(|mask| mask.mode != MaskMode::None)
+        self.masks
+            .iter()
+            .any(|mask| mask.mode != MaskMode::None && mask.kind.cuts())
     }
 
     /// The one shape the stack amounts to when it is a single adding mask
@@ -316,13 +751,19 @@ impl MaskStack {
     /// draws with no pass of its own, the shape riding on its vertices.
     /// None for an empty stack and for anything more.
     pub fn analytic(&self) -> Option<&ShapeMask> {
-        let mut cutting = self.masks.iter().filter(|mask| mask.mode != MaskMode::None);
+        let mut cutting = self
+            .masks
+            .iter()
+            .filter(|mask| mask.mode != MaskMode::None && mask.kind.cuts());
         let only = cutting.next()?;
-        (cutting.next().is_none()
-            && only.mode == MaskMode::Add
-            && only.opacity >= 1.0
-            && only.expand == 0.0)
-            .then_some(&only.shape)
+        if cutting.next().is_some()
+            || only.mode != MaskMode::Add
+            || only.opacity < 1.0
+            || only.expand != 0.0
+        {
+            return None;
+        }
+        only.kind.as_shape()
     }
 
     /// What the mask pass takes for this stack over a picture `width` by
@@ -336,36 +777,74 @@ impl MaskStack {
                 fallback
             }
         };
-        let masks: Vec<[[f32; 4]; 4]> = self
+        let short = width.min(height).max(1.0);
+        let (aspect_w, aspect_h) = (width / short, height / short);
+        let mut masks: Vec<[[f32; 4]; 4]> = Vec::new();
+        let mut points: Vec<[f32; 2]> = Vec::new();
+        for mask in self
             .masks
             .iter()
-            .filter(|mask| mask.mode != MaskMode::None)
+            .filter(|mask| mask.mode != MaskMode::None && mask.kind.cuts())
             .take(Self::MAX)
-            .map(|mask| {
-                let packed = mask.shape.uniform(width, height, pixel);
-                let extra = [
-                    mask.mode.code(),
-                    finite(mask.opacity, 1.0).clamp(0.0, 1.0),
-                    finite(mask.expand, 0.0).clamp(-0.5, 0.5),
-                    0.0,
-                ];
-                [packed.a, packed.b, packed.c, extra]
-            })
-            .collect();
+        {
+            let extra = [
+                mask.mode.code(),
+                finite(mask.opacity, 1.0).clamp(0.0, 1.0),
+                finite(mask.expand, 0.0).clamp(-0.5, 0.5),
+                0.0,
+            ];
+            let packed = match &mask.kind {
+                MaskKind::Shape(shape) => {
+                    let packed = shape.uniform(width, height, pixel);
+                    [packed.a, packed.b, packed.c, extra]
+                }
+                MaskKind::Path(path) => {
+                    let flat = path.flattened(aspect_w, aspect_h);
+                    let offset = points.len();
+                    let count = flat
+                        .len()
+                        .min(Self::MAX_POINTS - offset.min(Self::MAX_POINTS));
+                    points.extend_from_slice(&flat[..count]);
+                    let band =
+                        (finite(path.feather, 0.0).clamp(0.0, 1.0) * 0.5).max(pixel.max(1e-6));
+                    [
+                        [
+                            7.0,
+                            if path.invert { 1.0 } else { 0.0 },
+                            band,
+                            offset as f32,
+                        ],
+                        [count as f32, 0.0, 0.0, 0.0],
+                        [aspect_w, aspect_h, 0.0, 0.0],
+                        extra,
+                    ]
+                }
+            };
+            masks.push(packed);
+        }
         StackUniform {
             header: [masks.len() as f32, 0.0, 0.0, 0.0],
             masks,
+            points,
         }
     }
 
     /// The stack's uniform as the bytes the mask pass's `Params` holds:
-    /// the header, then [`MaskStack::MAX`] masks, unused ones zero.
+    /// the header, then [`MaskStack::MAX`] masks, unused ones zero, then
+    /// [`MaskStack::MAX_POINTS`] flattened path points, two to a
+    /// four-vector, the unused ones zero.
     pub fn params_bytes(uniform: &StackUniform) -> Vec<u8> {
         let mut floats: Vec<f32> = uniform.header.to_vec();
         for slot in 0..Self::MAX {
             match uniform.masks.get(slot) {
                 Some(mask) => floats.extend(mask.iter().flatten()),
                 None => floats.extend([0.0; 16]),
+            }
+        }
+        for slot in 0..Self::MAX_POINTS {
+            match uniform.points.get(slot) {
+                Some(point) => floats.extend(point),
+                None => floats.extend([0.0; 2]),
             }
         }
         floats
@@ -403,11 +882,16 @@ pub fn stack_coverage(stack: &StackUniform, u: f32, v: f32) -> f32 {
             c: mask[2],
         };
         let [mode, opacity, grow, _] = mask[3];
-        let covered = coverage_grown(&shape, u, v, grow) * opacity;
+        let k = if mask[0][0].round() as i32 == 7 {
+            path_coverage_grown(stack, mask, u, v, grow)
+        } else {
+            coverage_grown(&shape, u, v, grow)
+        };
+        let covered = k * opacity;
         kept = match mode.round() as i32 {
             1 => kept + covered - kept * covered,
             2 => kept * (1.0 - covered),
-            3 => kept * (1.0 - opacity + coverage_grown(&shape, u, v, grow) * opacity),
+            3 => kept * (1.0 - opacity + k * opacity),
             _ => kept,
         };
     }
@@ -435,6 +919,34 @@ pub fn coverage_grown(mask: &MaskUniform, u: f32, v: f32, grow: f32) -> f32 {
     let dy = (v - 0.5 - y) * aspect_h;
     let p = [dx * cos + dy * sin, -dx * sin + dy * cos];
     let d = distance(code, p, [half_w, half_h], radius) - grow;
+    let kept = 1.0 - smoothstep(-band * 0.5, band * 0.5, d);
+    if invert > 0.5 { 1.0 - kept } else { kept }
+}
+
+/// How much of the picture a packed pen path keeps at `u`, `v`, its
+/// edge moved out by `grow`: the shader's `mask_path_coverage_grown`,
+/// line for line.
+pub fn path_coverage_grown(
+    stack: &StackUniform,
+    mask: &[[f32; 4]; 4],
+    u: f32,
+    v: f32,
+    grow: f32,
+) -> f32 {
+    let [_, invert, band, offset] = mask[0];
+    let count = mask[1][0].round().max(0.0) as usize;
+    let offset = offset.round().max(0.0) as usize;
+    let Some(points) = stack
+        .points
+        .get(offset..offset.saturating_add(count).min(stack.points.len()))
+    else {
+        return 1.0;
+    };
+    if points.len() < 3 {
+        return 1.0;
+    }
+    let p = [(u - 0.5) * mask[2][0], (v - 0.5) * mask[2][1]];
+    let d = polygon_distance(points, p) - grow;
     let kept = 1.0 - smoothstep(-band * 0.5, band * 0.5, d);
     if invert > 0.5 { 1.0 - kept } else { kept }
 }
@@ -818,7 +1330,172 @@ mod tests {
     fn the_params_hold_a_header_and_every_slot() {
         let one = stack(vec![StackedMask::adding(circle(0.4))]);
         let bytes = MaskStack::params_bytes(&one.uniform(100.0, 100.0, PIXEL));
-        assert_eq!(bytes.len(), 16 + MaskStack::MAX * 64);
+        assert_eq!(
+            bytes.len(),
+            16 + MaskStack::MAX * 64 + MaskStack::MAX_POINTS * 8
+        );
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 1.0);
+    }
+    fn square_path() -> PathMask {
+        PathMask::new(vec![
+            PathPoint::corner([-0.25, -0.25]),
+            PathPoint::corner([0.25, -0.25]),
+            PathPoint::corner([0.25, 0.25]),
+            PathPoint::corner([-0.25, 0.25]),
+        ])
+    }
+
+    #[test]
+    fn a_pen_path_keeps_its_inside_and_drops_the_outside() {
+        let path = square_path();
+        assert!(path.coverage(0.5, 0.5, 100.0, 100.0, PIXEL) > 0.999);
+        assert!(path.coverage(0.1, 0.5, 100.0, 100.0, PIXEL) < 0.001);
+        // On the edge, half kept, as a shape's edge is.
+        assert!((path.coverage(0.75, 0.5, 100.0, 100.0, PIXEL) - 0.5).abs() < 1e-3);
+        let inverted = PathMask {
+            invert: true,
+            ..square_path()
+        };
+        assert!(inverted.coverage(0.5, 0.5, 100.0, 100.0, PIXEL) < 0.001);
+        assert!(inverted.coverage(0.1, 0.5, 100.0, 100.0, PIXEL) > 0.999);
+        // The same on a wide picture: x is a share of the width.
+        assert!(path.coverage(0.7, 0.5, 200.0, 100.0, PIXEL) > 0.999);
+        assert!(path.coverage(0.8, 0.5, 200.0, 100.0, PIXEL) < 0.001);
+    }
+
+    #[test]
+    fn a_bezier_side_bows_out_and_a_corner_stays_sharp() {
+        // A square whose right side bows out through smooth handles.
+        let mut path = square_path();
+        path.points[1].handle_out = Some([0.2, 0.15]);
+        path.points[2].handle_in = Some([0.2, -0.15]);
+        // Past the straight edge (u = 0.75) the bow still keeps picture.
+        assert!(path.coverage(0.8, 0.5, 100.0, 100.0, PIXEL) > 0.999);
+        assert!(square_path().coverage(0.8, 0.5, 100.0, 100.0, PIXEL) < 0.001);
+        // The corner itself is still a corner: just outside it, nothing.
+        assert!(path.coverage(0.76, 0.24, 100.0, 100.0, PIXEL) < 0.001);
+    }
+
+    #[test]
+    fn a_pen_paths_feather_softens_like_a_shapes() {
+        let soft = PathMask {
+            feather: 0.4,
+            ..square_path()
+        };
+        // Feather 0.4 is a band 0.2 wide centred on the edge at u=0.75.
+        assert!((soft.coverage(0.75, 0.5, 100.0, 100.0, PIXEL) - 0.5).abs() < 1e-3);
+        assert!(soft.coverage(0.65, 0.5, 100.0, 100.0, PIXEL) > 0.9999);
+        assert!(soft.coverage(0.85, 0.5, 100.0, 100.0, PIXEL) < 1e-4);
+    }
+
+    #[test]
+    fn a_pen_path_joins_the_stack_with_the_shape_masks() {
+        // A circle with a square pen path subtracted: a ring with corners.
+        let ring = stack(vec![
+            StackedMask::adding(circle(0.8)),
+            StackedMask {
+                mode: MaskMode::Subtract,
+                ..StackedMask::adding_path(square_path())
+            },
+        ]);
+        assert!(stacked(&ring, 0.5, 0.5) < 1e-3, "the path's hole");
+        assert!(stacked(&ring, 0.5, 0.15) > 0.999, "circle above the square");
+        assert!(stacked(&ring, 0.98, 0.98) < 1e-3, "outside both");
+        // Intersect keeps only the overlap of path and shape.
+        let lens = stack(vec![
+            StackedMask::adding_path(square_path()),
+            StackedMask {
+                mode: MaskMode::Intersect,
+                ..StackedMask::adding(circle(0.6))
+            },
+        ]);
+        assert!(stacked(&lens, 0.5, 0.5) > 0.999);
+        assert!(
+            stacked(&lens, 0.72, 0.72) < 1e-3,
+            "in the square, out of the circle"
+        );
+        // One plain pen path still takes the mask pass, never the vertex.
+        let one = stack(vec![StackedMask::adding_path(square_path())]);
+        assert_eq!(one.analytic(), None);
+        assert!(stacked(&one, 0.5, 0.5) > 0.999);
+        assert!(stacked(&one, 0.1, 0.1) < 0.001);
+    }
+
+    #[test]
+    fn a_pen_paths_expand_and_opacity_weigh_like_a_shapes() {
+        let grown = stack(vec![StackedMask {
+            expand: 0.1,
+            ..StackedMask::adding_path(square_path())
+        }]);
+        assert!(stacked(&grown, 0.82, 0.5) > 0.999, "edge moved out");
+        assert!(stacked(&grown, 0.9, 0.5) < 0.001);
+        let half = stack(vec![StackedMask {
+            opacity: 0.5,
+            ..StackedMask::adding_path(square_path())
+        }]);
+        assert!((stacked(&half, 0.5, 0.5) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_unusable_path_cuts_nothing() {
+        let two = PathMask::new(vec![
+            PathPoint::corner([0.0, 0.0]),
+            PathPoint::corner([0.2, 0.2]),
+        ]);
+        assert!(!two.is_valid());
+        assert_eq!(two.coverage(0.1, 0.1, 100.0, 100.0, PIXEL), 1.0);
+        let subtracting = stack(vec![StackedMask {
+            mode: MaskMode::Subtract,
+            ..StackedMask::adding_path(two)
+        }]);
+        assert!(!subtracting.cuts());
+        assert_eq!(stacked(&subtracting, 0.5, 0.5), 1.0);
+        let many = PathMask::new(
+            (0..=PathMask::MAX_POINTS)
+                .map(|i| PathPoint::corner([i as f64 / 100.0, 0.0]))
+                .collect(),
+        );
+        assert!(!many.is_valid());
+    }
+
+    #[test]
+    fn inserting_a_point_keeps_the_curve_and_toggling_makes_handles() {
+        let mut path = PathMask::default();
+        let before = path.segment_point(0, 0.5).unwrap();
+        assert!(path.insert_point(0, 0.5));
+        assert_eq!(path.points.len(), 5);
+        let on_curve = path.points[1].anchor;
+        assert!((on_curve[0] - before[0]).abs() < 1e-9);
+        assert!((on_curve[1] - before[1]).abs() < 1e-9);
+        assert!(path.remove_point(1));
+        assert_eq!(path.points.len(), 4);
+        let mut square = square_path();
+        assert!(square.toggle_smooth(0));
+        assert!(square.points[0].is_smooth());
+        assert!(square.toggle_smooth(0));
+        assert!(!square.points[0].is_smooth());
+        // Three anchors is the floor.
+        let mut triangle = PathMask::new(vec![
+            PathPoint::corner([0.0, -0.3]),
+            PathPoint::corner([0.3, 0.3]),
+            PathPoint::corner([-0.3, 0.3]),
+        ]);
+        assert!(!triangle.remove_point(0));
+    }
+
+    #[test]
+    fn a_keyframed_path_interpolates_or_holds() {
+        let a = square_path();
+        let mut b = square_path();
+        for point in &mut b.points {
+            point.anchor[0] += 0.2;
+        }
+        let mid = a.interpolate(&b, 0.5);
+        assert!((mid.points[0].anchor[0] - (-0.15)).abs() < 1e-9);
+        // A different anchor count holds the earlier path whole.
+        let mut grown = b.clone();
+        grown.points.push(PathPoint::corner([0.0, 0.4]));
+        assert_eq!(a.interpolate(&grown, 0.5).points, a.points);
+        assert_eq!(interpolate_points(&a.points, &grown.points, 0.5), a.points);
     }
 }

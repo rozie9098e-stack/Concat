@@ -3051,6 +3051,46 @@ mod tests {
         assert!(mask.invert && (mask.feather.value - 0.3).abs() < 1e-12);
         let width = concat_export::flatten::value_at(&clip, width, 0.5);
         assert!((width - 0.7).abs() < 1e-9, "the key rides: {width}");
+
+        // The same mask redrawn as a pen path through the patch, then
+        // keyed whole through `setMaskPath` for rotoscoping.
+        let points = json!([
+            { "anchor": [0.0, -0.3], "out": [0.15, 0.0], "in": [-0.15, 0.0] },
+            { "anchor": [0.3, 0.2] },
+            { "anchor": [-0.3, 0.2] }
+        ]);
+        let request: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path, "command": {
+                "op": "updateClip", "clipId": clip_id,
+                "patch": { "masks": [{ "id": mask_id,
+                    "source": { "kind": "path", "points": points } }] } }
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let request: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path, "command": {
+                "op": "setMaskPath", "clipId": clip_id, "maskId": mask_id,
+                "at": 0.5, "points": [
+                    { "anchor": [0.1, -0.3] },
+                    { "anchor": [0.35, 0.2] },
+                    { "anchor": [-0.25, 0.2] }
+                ] }
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let (_, clip) = clips(&api, &path).remove(0);
+        let mask = clip
+            .masks
+            .iter()
+            .find_map(dm::Entry::known)
+            .expect("a mask");
+        let dm::MaskSource::Path { points } = &mask.source else {
+            panic!("a pen path");
+        };
+        assert_eq!(points.value.len(), 3);
+        assert_eq!(points.value[0].handle_out, Some([0.15, 0.0]));
+        assert_eq!(points.keys.len(), 1, "the path key landed");
+        assert_eq!(points.keys[0].value[0].anchor, [0.1, -0.3]);
     }
 
     /// A SubRip file's subtitles go on the timeline where the file times

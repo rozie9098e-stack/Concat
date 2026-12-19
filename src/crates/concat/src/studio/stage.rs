@@ -3,6 +3,7 @@
 //! The stage: what is drawn over the monitor and handled on it.
 
 use super::*;
+use concat_doc::commands::MaskNumber;
 
 /// Where on its content time a clip is shown at the playhead, held to its
 /// window: where a keyed number is read and written.
@@ -242,8 +243,46 @@ impl Studio {
                     item.kept_w = kept.0.round() as i32;
                     item.kept_h = kept.1.round() as i32;
                 }
-                // The mask's outline and grips, on the one clip selected.
+                // The pen mask's outline, anchors and grips, on the one
+                // clip selected.
                 if selected
+                    && self.selection.len() == 1
+                    && let Some(frame) = self.pen_frame(clip, &id)
+                {
+                    let drawing = self
+                        .pen_drawing
+                        .as_ref()
+                        .is_some_and(|drawing| drawing.clip == id);
+                    item.mask = masks::PEN_PLACE as i32;
+                    item.mask_path = frame.outline(!drawing).into();
+                    item.pen_drawing = drawing;
+                    item.pen_selected = self.pen_point.map_or(-1, |index| index as i32);
+                    let grips = frame.grips().map(|grip| frame.fraction(grip));
+                    (item.mask_cx, item.mask_cy) = grips[0];
+                    (item.mask_rx, item.mask_ry) = grips[1];
+                    (item.mask_fx, item.mask_fy) = grips[2];
+                    let points: Vec<PenPointData> = frame
+                        .anchors()
+                        .into_iter()
+                        .zip(frame.handles())
+                        .map(|(anchor, (handle_in, handle_out))| {
+                            let (x, y) = frame.fraction(anchor);
+                            let (in_x, in_y) = frame.fraction(handle_in.unwrap_or(anchor));
+                            let (out_x, out_y) = frame.fraction(handle_out.unwrap_or(anchor));
+                            PenPointData {
+                                x,
+                                y,
+                                in_x,
+                                in_y,
+                                out_x,
+                                out_y,
+                                has_in: handle_in.is_some(),
+                                has_out: handle_out.is_some(),
+                            }
+                        })
+                        .collect();
+                    item.pen_points = ModelRc::new(VecModel::from(points));
+                } else if selected
                     && self.selection.len() == 1
                     && let Some(frame) = self.mask_frame(clip)
                 {
@@ -276,6 +315,32 @@ impl Studio {
         let mask = masking::MaskAt::of(self.current_mask(clip)?, at)?;
         Some(MaskFrame::new(
             mask,
+            &self.footprint(clip),
+            self.output_size(),
+            (
+                shown_at(clip, KeyProperty::StretchX, at),
+                shown_at(clip, KeyProperty::StretchY, at),
+            ),
+        ))
+    }
+
+    /// The clip's pen mask placed in the frame at the playhead, its
+    /// anchors at their ride's values - or the drawing's anchors while
+    /// the pen is drawing it. None for a clip whose current mask is not
+    /// a pen path.
+    fn pen_frame(&self, clip: &Item, id: &str) -> Option<PenFrame> {
+        if !self.kind(clip).is_visual() {
+            return None;
+        }
+        let at = at_playhead(clip, self.playhead);
+        let mut pen = masking::PenAt::of(self.current_mask(clip)?, at)?;
+        if let Some(drawing) = &self.pen_drawing
+            && drawing.clip == id
+        {
+            pen.points = drawing.points.clone();
+        }
+        Some(PenFrame::new(
+            pen,
             &self.footprint(clip),
             self.output_size(),
             (
@@ -513,6 +578,18 @@ impl Studio {
             return;
         }
         let (x, y) = (f64::from(x), f64::from(y));
+        // The pen drawing takes the press before anything else: it is an
+        // anchor, or the close when it lands on the first anchor.
+        if self.pen_drawing.is_some() {
+            self.pen_pressed(x, y);
+            return;
+        }
+        // A press on the current pen mask's edge puts an anchor there,
+        // and a press inside it drags the whole mask; either is the pen
+        // at work, not the picture moving.
+        if !additive && self.pen_stage_pressed(x, y) {
+            return;
+        }
         // As on the lanes: what the inspector holds for the current
         // selection lands before the selection changes under it - and a
         // press on the floor, which clears it, is the commonest way out of
@@ -605,6 +682,154 @@ impl Studio {
         };
     }
 
+    /// A press while the pen is drawing, in fractions of the frame: an
+    /// anchor there, its handles pulled out by the drag that follows, or
+    /// the close on the first anchor.
+    fn pen_pressed(&mut self, x: f64, y: f64) {
+        self.flush_commit();
+        let Some(drawing) = self.pen_drawing.clone() else {
+            return;
+        };
+        let Some(clip) = self.clip(&drawing.clip).cloned() else {
+            self.pen_drawing = None;
+            return;
+        };
+        let Some(frame) = self.pen_frame(&clip, &drawing.clip) else {
+            self.pen_drawing = None;
+            return;
+        };
+        let (width, height) = self.output_size();
+        let at = (x * f64::from(width), y * f64::from(height));
+        if drawing.points.len() >= 3
+            && let Some(first) = frame.anchors().first()
+            && (first.0 - at.0).hypot(first.1 - at.1) <= 12.0
+        {
+            self.pen_close();
+            return;
+        }
+        if drawing.points.len() >= concat_core::mask::PathMask::MAX_POINTS {
+            self.notify(&t("mask.penFull"), true);
+            return;
+        }
+        let anchor = frame.anchor_at(at);
+        let index = drawing.points.len();
+        if let Some(drawing) = &mut self.pen_drawing {
+            drawing
+                .points
+                .push(concat_doc::model::PathPoint::corner(anchor));
+        }
+        self.pen_point = Some(index);
+        self.gesture = Gesture::PenDraw {
+            clip: drawing.clip,
+            index,
+        };
+        self.request_preview();
+    }
+
+    /// A press on the selected clip's pen mask, in fractions of the
+    /// frame: on its edge a new anchor, inside it a drag of the whole
+    /// mask. True when the press was the pen's.
+    fn pen_stage_pressed(&mut self, x: f64, y: f64) -> bool {
+        let Some(id) = self.sole_selection() else {
+            return false;
+        };
+        let Some(clip) = self.clip(&id).cloned() else {
+            return false;
+        };
+        if self.lane_locked(clip.lane) {
+            return false;
+        }
+        let Some(frame) = self.pen_frame(&clip, &id) else {
+            return false;
+        };
+        let (width, height) = self.output_size();
+        let at = (x * f64::from(width), y * f64::from(height));
+        // The reach of a press on the edge, in frame pixels: about ten
+        // screen pixels on a stage of the size a laptop gives it.
+        let reach = 0.01 * f64::from(width.max(height));
+        if let Some((segment, t)) = frame.segment_near(at, reach) {
+            self.flush_commit();
+            self.begin_echo();
+            let focus = self.mask_focus.clone();
+            let playhead = self.playhead;
+            let mut inserted = None;
+            self.echo_edit(&id, |clip| {
+                let at = at_playhead(clip, playhead);
+                let Some(index) =
+                    masks::current_index(&doc_view::masks(&clip.masks), focus.as_deref())
+                else {
+                    return;
+                };
+                let Some(mask) = clip
+                    .masks
+                    .iter_mut()
+                    .filter_map(model::Entry::known_mut)
+                    .nth(index)
+                else {
+                    return;
+                };
+                let Some(points) = doc_view::path_points_at(mask, at) else {
+                    return;
+                };
+                let mut engine = concat_core::mask::PathMask::new(
+                    points
+                        .iter()
+                        .map(|point| concat_core::mask::PathPoint {
+                            anchor: point.anchor,
+                            handle_in: point.handle_in,
+                            handle_out: point.handle_out,
+                        })
+                        .collect(),
+                );
+                if engine.insert_point(segment, t) {
+                    inserted = Some(segment + 1);
+                    let points = engine
+                        .points
+                        .into_iter()
+                        .map(|point| concat_doc::model::PathPoint {
+                            anchor: point.anchor,
+                            handle_in: point.handle_in,
+                            handle_out: point.handle_out,
+                        })
+                        .collect();
+                    doc_view::write_path_at(mask, points, at);
+                }
+            });
+            if let Some(index) = inserted {
+                self.pen_point = Some(index);
+                // The new anchor is held: dragging moves it, and the
+                // release commits the insertion and the move together.
+                if let Some(clip) = self.clip(&id).cloned()
+                    && let Some(frame) = self.pen_frame(&clip, &id)
+                {
+                    self.gesture = Gesture::StagePen {
+                        clip: id,
+                        part: PenPart::Anchor(index),
+                        frame: Box::new(frame),
+                        from: at,
+                    };
+                }
+                self.request_preview();
+                return true;
+            }
+            self.echo = None;
+            return false;
+        }
+        if frame.inside(at) {
+            self.flush_commit();
+            self.begin_echo();
+            self.pen_point = None;
+            self.gesture = Gesture::StagePen {
+                clip: id,
+                part: PenPart::Move,
+                frame: Box::new(frame),
+                from: at,
+            };
+            return true;
+        }
+        false
+    }
+
     /// A double-click on the stage floor. The click before it selected
     /// what is under the point; a title there, selected on its own, has
     /// its words opened for typing in the inspector. Anything else, and a
@@ -684,7 +909,70 @@ impl Studio {
         }
         let kind = self.kind(&clip);
         let (width, height) = self.output_size();
+        // A grip of the pen mask: an anchor from 100, its handle in from
+        // 200 and out from 300, each a thousand more with Alt held -
+        // which on an anchor turns it corner or smooth instead of
+        // dragging it.
+        if grip >= 100 {
+            let alt = grip >= 1000;
+            let grip = if alt { grip - 1000 } else { grip };
+            let part = if grip >= 300 {
+                PenPart::HandleOut((grip - 300) as usize)
+            } else if grip >= 200 {
+                PenPart::HandleIn((grip - 200) as usize)
+            } else {
+                PenPart::Anchor((grip - 100) as usize)
+            };
+            let Some(frame) = self.pen_frame(&clip, id) else {
+                return;
+            };
+            self.flush_commit();
+            if alt {
+                if let PenPart::Anchor(index) = part {
+                    self.pen_toggle_point(id, &clip, index);
+                }
+                return;
+            }
+            if let PenPart::Anchor(index) = part {
+                self.pen_point = Some(index);
+            }
+            self.begin_echo();
+            self.gesture = Gesture::StagePen {
+                clip: id.to_owned(),
+                part,
+                frame: Box::new(frame),
+                from: (
+                    f64::from(x) * f64::from(width),
+                    f64::from(y) * f64::from(height),
+                ),
+            };
+            return;
+        }
         // A grip of the mask: the mask is what moves, not the picture.
+        // On a pen mask the move, turn and feather grips are the pen's;
+        // the box grips are not drawn for it.
+        if let Some(grip) = MaskGrip::of(grip)
+            && let Some(frame) = self.pen_frame(&clip, id)
+        {
+            let part = match grip {
+                MaskGrip::Move => PenPart::Move,
+                MaskGrip::Rotate => PenPart::Rotate,
+                MaskGrip::Feather => PenPart::Feather,
+                _ => return,
+            };
+            self.flush_commit();
+            self.begin_echo();
+            self.gesture = Gesture::StagePen {
+                clip: id.to_owned(),
+                part,
+                frame: Box::new(frame),
+                from: (
+                    f64::from(x) * f64::from(width),
+                    f64::from(y) * f64::from(height),
+                ),
+            };
+            return;
+        }
         if let Some(grip) = MaskGrip::of(grip) {
             let Some(frame) = self.mask_frame(&clip) else {
                 return;
@@ -776,6 +1064,56 @@ impl Studio {
                 half,
             }
         };
+    }
+
+    /// Alt on an anchor: corner to smooth or back, in one command on
+    /// the same terms as closing a drawing.
+    fn pen_toggle_point(&mut self, id: &str, clip: &Item, index: usize) {
+        let Some(mask) = self
+            .current_mask(clip)
+            .filter(|mask| doc_view::mask_is_pen(mask))
+        else {
+            return;
+        };
+        let at = at_playhead(clip, self.playhead);
+        let Some(points) = doc_view::path_points_at(mask, at) else {
+            return;
+        };
+        let mut engine = concat_core::mask::PathMask::new(
+            points
+                .iter()
+                .map(|point| concat_core::mask::PathPoint {
+                    anchor: point.anchor,
+                    handle_in: point.handle_in,
+                    handle_out: point.handle_out,
+                })
+                .collect(),
+        );
+        if !engine.toggle_smooth(index) {
+            return;
+        }
+        self.pen_point = Some(index);
+        let keyed = matches!(
+            &mask.source,
+            concat_doc::model::MaskSource::Path { points } if points.is_keyed()
+        );
+        if let Some(item) = doc_view::parse::<ItemId>(id) {
+            self.apply(Command::SetMaskPath {
+                item,
+                mask: mask.id,
+                at: keyed.then_some(at),
+                points: engine
+                    .points
+                    .into_iter()
+                    .map(|point| concat_doc::model::PathPoint {
+                        anchor: point.anchor,
+                        handle_in: point.handle_in,
+                        handle_out: point.handle_out,
+                    })
+                    .collect(),
+                ease: model::Ease::LINEAR,
+            });
+        }
     }
 
     /// The pointer moved with a stage gesture live: the echo follows, and
@@ -1069,6 +1407,131 @@ impl Studio {
                     }
                 });
             }
+            Gesture::PenDraw { clip, index } => {
+                // The drag pulls the new anchor's handles out: smooth,
+                // mirrored, and a corner again when it comes back.
+                let (width, height) = self.output_size();
+                let at = (x * f64::from(width), y * f64::from(height));
+                if let Some(item) = self.clip(clip).cloned()
+                    && let Some(frame) = self.pen_frame(&item, clip)
+                    && let Some(drawing) = &mut self.pen_drawing
+                    && let Some(point) = drawing.points.get_mut(*index)
+                {
+                    let pulled = frame.anchor_at(at);
+                    let handle = [pulled[0] - point.anchor[0], pulled[1] - point.anchor[1]];
+                    if handle[0].hypot(handle[1]) < 0.004 {
+                        point.handle_in = None;
+                        point.handle_out = None;
+                    } else {
+                        point.handle_out = Some(handle);
+                        point.handle_in = Some([-handle[0], -handle[1]]);
+                    }
+                }
+            }
+            Gesture::StagePen {
+                clip,
+                part,
+                frame,
+                from,
+            } => {
+                let to = (x * f64::from(width), y * f64::from(height));
+                let focus = self.mask_focus.clone();
+                match part {
+                    PenPart::Move | PenPart::Rotate | PenPart::Feather => {
+                        let mut next = frame.dragged_numbers(*part, *from, to);
+                        if snap && *part == PenPart::Rotate {
+                            next.rotation = (next.rotation / 15.0).round() * 15.0;
+                        }
+                        let start = &frame.pen;
+                        let numbers = [
+                            (MaskNumber::X, next.x, start.x),
+                            (MaskNumber::Y, next.y, start.y),
+                            (MaskNumber::Rotation, next.rotation, start.rotation),
+                            (MaskNumber::Feather, next.feather, start.feather),
+                        ];
+                        self.echo_edit(clip, |clip| {
+                            let at = at_playhead(clip, playhead);
+                            let Some(index) = masks::current_index(
+                                &doc_view::masks(&clip.masks),
+                                focus.as_deref(),
+                            ) else {
+                                return;
+                            };
+                            let Some(mask) = clip
+                                .masks
+                                .iter_mut()
+                                .filter_map(model::Entry::known_mut)
+                                .nth(index)
+                            else {
+                                return;
+                            };
+                            for (number, value, was) in numbers {
+                                if value != was
+                                    && let Some(held) = doc_view::mask_number_mut(mask, number)
+                                {
+                                    doc_view::write_at(
+                                        held,
+                                        doc_view::mask_clamp(number, value),
+                                        at,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    PenPart::Anchor(index)
+                    | PenPart::HandleIn(index)
+                    | PenPart::HandleOut(index) => {
+                        let index = *index;
+                        let mut points = frame.pen.points.clone();
+                        if let Some(point) = points.get_mut(index) {
+                            let held = frame.anchor_at(to);
+                            match part {
+                                PenPart::Anchor(_) => {
+                                    // Held where it was grabbed, not by
+                                    // its middle.
+                                    let grabbed = frame.anchor_at(*from);
+                                    let was = frame.pen.points[index].anchor;
+                                    point.anchor = [
+                                        was[0] + held[0] - grabbed[0],
+                                        was[1] + held[1] - grabbed[1],
+                                    ];
+                                }
+                                PenPart::HandleIn(_) => {
+                                    point.handle_in = Some([
+                                        held[0] - point.anchor[0],
+                                        held[1] - point.anchor[1],
+                                    ]);
+                                }
+                                PenPart::HandleOut(_) => {
+                                    point.handle_out = Some([
+                                        held[0] - point.anchor[0],
+                                        held[1] - point.anchor[1],
+                                    ]);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        self.echo_edit(clip, |clip| {
+                            let at = at_playhead(clip, playhead);
+                            let Some(index) = masks::current_index(
+                                &doc_view::masks(&clip.masks),
+                                focus.as_deref(),
+                            ) else {
+                                return;
+                            };
+                            let Some(mask) = clip
+                                .masks
+                                .iter_mut()
+                                .filter_map(model::Entry::known_mut)
+                                .nth(index)
+                            else {
+                                return;
+                            };
+                            doc_view::write_path_at(mask, points, at);
+                        });
+                    }
+                }
+            }
             Gesture::StageMask {
                 clip,
                 grip,
@@ -1148,6 +1611,11 @@ impl Studio {
             .then(|| self.stroke_overlay())
             .filter(|(path, _, _)| !path.is_empty());
         let gesture = std::mem::replace(&mut self.gesture, Gesture::None);
+        if matches!(gesture, Gesture::PenDraw { .. }) {
+            // The anchor is laid; the drawing goes on.
+            self.request_preview();
+            return;
+        }
         let touched: Vec<String> = match gesture {
             Gesture::StageMove { origins, .. } => {
                 origins.into_iter().map(|origin| origin.clip).collect()
@@ -1157,6 +1625,7 @@ impl Studio {
             | Gesture::StageStretch { clip, .. }
             | Gesture::StageCrop { clip, .. }
             | Gesture::StageMask { clip, .. }
+            | Gesture::StagePen { clip, .. }
             | Gesture::TextWidth { clip, .. }
             | Gesture::TextHeight { clip, .. } => vec![clip],
             Gesture::Paint {
