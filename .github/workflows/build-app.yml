@@ -320,7 +320,7 @@ jobs:
         if: matrix.platform == 'macos'
         run: |
           set -euo pipefail
-          brew install cmake dylibbundler pkgconf nasm libvpx svt-av1 opus dav1d
+          brew install cmake dylibbundler pkgconf nasm libvpx svt-av1 opus dav1d || brew link --overwrite cmake dylibbundler pkgconf nasm libvpx svt-av1 opus dav1d
           echo "versions=$(brew list --versions libvpx svt-av1 opus dav1d | shasum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: FFmpeg for macOS (cached)
         id: ffmpeg-macos
