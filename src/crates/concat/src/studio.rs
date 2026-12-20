@@ -2084,15 +2084,19 @@ fn command_kind(command: &Command) -> &'static str {
         Command::AddTransitionClip { .. } => "Add transition",
         Command::SetClipSpeedCurve { curve: Some(_), .. } => "Speed ramp",
         Command::SetClipSpeedCurve { .. } => "Remove speed ramp",
-        Command::SetClipKey { .. } | Command::SetEffectKey { .. } | Command::SetMaskKey { .. } => {
-            "Set keyframe"
-        }
+        Command::SetClipKey { .. }
+        | Command::SetEffectKey { .. }
+        | Command::SetMaskKey { .. }
+        | Command::SetMaskPath { at: Some(_), .. } => "Set keyframe",
+        Command::SetMaskPath { .. } => "Edit mask path",
         Command::ClearClipKey { .. }
         | Command::ClearEffectKey { .. }
-        | Command::ClearMaskKey { .. } => "Remove keyframe",
+        | Command::ClearMaskKey { .. }
+        | Command::ClearMaskPathKey { at: Some(_), .. } => "Remove keyframe",
         Command::ClearClipKeys { .. }
         | Command::ClearEffectKeys { .. }
-        | Command::ClearMaskKeys { .. } => "Remove keyframes",
+        | Command::ClearMaskKeys { .. }
+        | Command::ClearMaskPathKey { .. } => "Remove keyframes",
         Command::SetClipCutout {
             cutout: Some(_), ..
         } => "Remove background",
