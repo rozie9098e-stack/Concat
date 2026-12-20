@@ -559,6 +559,13 @@ impl Studio {
     /// of everything selected that is under the playhead. Empty stage
     /// clears the selection, as an empty lane does.
     pub fn stage_pressed(&mut self, x: f32, y: f32, additive: bool) {
+        // The pen drawing takes the press before anything else - an
+        // eyedropper or a cutout brush left armed included: it is an
+        // anchor, or the close when it lands on the first anchor.
+        if self.pen_drawing.is_some() {
+            self.pen_pressed(f64::from(x), f64::from(y));
+            return;
+        }
         // An armed eyedropper takes the press before a brush or a move.
         if let Some(pick) = self.picking.clone() {
             self.gesture = Gesture::None;
@@ -578,12 +585,6 @@ impl Studio {
             return;
         }
         let (x, y) = (f64::from(x), f64::from(y));
-        // The pen drawing takes the press before anything else: it is an
-        // anchor, or the close when it lands on the first anchor.
-        if self.pen_drawing.is_some() {
-            self.pen_pressed(x, y);
-            return;
-        }
         // A press on the current pen mask's edge puts an anchor there,
         // and a press inside it drags the whole mask; either is the pen
         // at work, not the picture moving.

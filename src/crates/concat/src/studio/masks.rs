@@ -242,9 +242,16 @@ impl Studio {
         if !is_mask_field(field) {
             return false;
         }
-        // Anything but laying a pen down puts the pen down: the drawing
-        // belongs to the mask it was started on.
-        if !matches!(field, ClipField::MaskAdd | ClipField::MaskShape) {
+        // The drawing belongs to the mask it was started on: picking
+        // another mask, removing or reordering one, or laying a shape
+        // down puts the pen down. Its numbers - feather, mode, invert -
+        // may be tuned mid-drawing without losing the path so far.
+        let pen_place = value.round() as usize == PEN_PLACE;
+        if matches!(
+            field,
+            ClipField::MaskSelect | ClipField::MaskRemove | ClipField::MaskMove
+        ) || (matches!(field, ClipField::MaskAdd | ClipField::MaskShape) && !pen_place)
+        {
             self.pen_drawing = None;
             self.pen_point = None;
         }
@@ -392,6 +399,19 @@ impl Studio {
             && matches!(field, ClipField::MaskAdd | ClipField::MaskShape)
             && let Some(clip) = single
         {
+            // The monitor is the pen's now: a cutout brush left armed
+            // would take every press for a stroke instead of an anchor.
+            self.painting = false;
+            // The drawing is only shown - and only makes sense - with
+            // its clip under the playhead: bring the playhead to it
+            // rather than collect anchors invisibly on a clip the
+            // monitor is not showing.
+            if let Some(item) = self.clip(&clip).cloned() {
+                let playhead = doc_view::tick(f64::from(self.playhead));
+                if playhead < item.start || playhead >= doc_view::end(&item) {
+                    self.seek(doc_view::start_s(&item) as f32);
+                }
+            }
             self.pen_drawing = Some(PenDrawing {
                 clip,
                 mask: self.mask_focus.clone().unwrap_or_default(),

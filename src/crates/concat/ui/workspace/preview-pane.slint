@@ -607,6 +607,23 @@ component MaskItem inherits Rectangle {
         stroke-width: 1px;
     }
 
+    // The anchors laid so far while the pen is drawing: plain marks,
+    // not grips, so every press is still the next anchor - but a laid
+    // anchor must be seen, the first one most of all, or the press
+    // that laid it reads as nothing happening. The first anchor is a
+    // ring: it is the one that closes the path.
+    for point[index] in root.item.mask == 6 && root.item.pen-drawing
+        ? root.item.pen-points : []: Rectangle {
+        x: point.x * root.width - (index == 0 ? 7px : 4.5px);
+        y: point.y * root.height - (index == 0 ? 7px : 4.5px);
+        width: index == 0 ? 14px : 9px;
+        height: index == 0 ? 14px : 9px;
+        border-radius: index == 0 ? 7px : 2px;
+        background: index == 0 ? transparent : Theme.accent;
+        border-width: 2px;
+        border-color: index == 0 ? Theme.accent : #ffffff;
+    }
+
     if !root.item.pen-drawing: Grip {
         turn: true;
         at-x: root.item.mask-cx * root.width;
